@@ -18,17 +18,43 @@ import (
 	"github.com/google/uuid"
 )
 
-var videoPromptHintRe = regexp.MustCompile(`(?i)\b(video|videos|veo|mp4|clip|clips|animasi|animation|footage)\b`)
+var videoPromptHintRe = regexp.MustCompile(`(?i)\b(video|videos|veo|mp4|clip|clips|animasi|animation|footage|music|song|lyria)\b|视频|短片|动画|音乐|歌曲|配乐`)
 
 // PromptRequestsVideo reports whether prompt likely asks Gemini Web to generate a video.
 func PromptRequestsVideo(prompt string) bool {
 	return videoPromptHintRe.MatchString(prompt)
 }
 
-// UploadedFile represents the [[uploadPath], safeName] tuple expected in inner[0][3].
+func isAsyncVideoPlaceholderText(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.Contains(lower, "generating your video") ||
+		strings.Contains(trimmed, "正在生成您的视频") ||
+		strings.Contains(trimmed, "正在为您生成视频")
+}
+
+// UploadedFile represents an uploaded attachment reference for inner[0][3].
 type UploadedFile struct {
 	Path     string
 	Filename string
+	MimeType string
+}
+
+func attachmentKindForMIME(mimeType string) int {
+	m := strings.ToLower(strings.TrimSpace(mimeType))
+	switch {
+	case strings.HasPrefix(m, "image/"):
+		return 1
+	case strings.HasPrefix(m, "video/"):
+		return 2
+	case strings.HasPrefix(m, "audio/"):
+		return 4
+	default:
+		return 3
+	}
 }
 
 // StreamOptions configures a StreamGenerate request.
@@ -109,6 +135,7 @@ func (ac *AccountClient) uploadFileLocked(ctx context.Context, sc *transport.Ste
 	pushID := ac.pushID
 	pctx := ac.pctx
 	cookie := ac.cookieHeader
+	authUser := ac.authUser
 	startGen := ac.cookieGen.Load()
 	ac.mu.RUnlock()
 	if pushID == "" {
@@ -144,7 +171,7 @@ func (ac *AccountClient) uploadFileLocked(ctx context.Context, sc *transport.Ste
 		ac.absorbAndPersistCookiesWithGen(res.SetCookies, startGen, true)
 		trimmed := strings.TrimSpace(res.Body)
 		if res.Status == 200 && strings.HasPrefix(trimmed, "/") {
-			return UploadedFile{Path: trimmed, Filename: safeName}, nil
+			return UploadedFile{Path: trimmed, Filename: safeName, MimeType: contentType}, nil
 		}
 	}
 
@@ -163,14 +190,19 @@ func (ac *AccountClient) uploadFileLocked(ctx context.Context, sc *transport.Ste
 		"x-goog-upload-command":               "start",
 		"x-goog-upload-protocol":              "resumable",
 		"x-goog-upload-header-content-length": strconv.Itoa(len(data)),
+		"x-goog-upload-header-content-type":   contentType,
 		"content-type":                        "application/x-www-form-urlencoded;charset=UTF-8",
 	}
 	if pctx != "" {
 		initHeaders["x-client-pctx"] = pctx
 	}
+	initURL := "https://push.clients6.google.com/upload/"
+	if authUser > 0 {
+		initURL += "?authuser=" + strconv.Itoa(authUser)
+	}
 	initRes, initErr := sc.Do(ctx, transport.RequestOptions{
 		Method:  "POST",
-		URL:     "https://push.clients6.google.com/upload/",
+		URL:     initURL,
 		Kind:    transport.ReqKindCORS,
 		Headers: initHeaders,
 		Body:    []byte("File name: " + safeName),
@@ -193,7 +225,7 @@ func (ac *AccountClient) uploadFileLocked(ctx context.Context, sc *transport.Ste
 				"push-id":               pushID,
 				"x-goog-upload-command": "upload, finalize",
 				"x-goog-upload-offset":  "0",
-				"content-type":          "application/x-www-form-urlencoded;charset=UTF-8",
+				"content-type":          contentType,
 			}
 			if pctx != "" {
 				putHeaders["x-client-pctx"] = pctx
@@ -210,7 +242,7 @@ func (ac *AccountClient) uploadFileLocked(ctx context.Context, sc *transport.Ste
 				ac.absorbAndPersistCookiesWithGen(putRes.SetCookies, startGen, true)
 				trimmed := strings.TrimSpace(putRes.Body)
 				if putRes.Status == 200 && strings.HasPrefix(trimmed, "/") {
-					return UploadedFile{Path: trimmed, Filename: safeName}, nil
+					return UploadedFile{Path: trimmed, Filename: safeName, MimeType: contentType}, nil
 				}
 			}
 		}
@@ -282,7 +314,16 @@ func (ac *AccountClient) BuildInnerRequest(prompt string, opts StreamOptions) (i
 	if len(opts.Files) > 0 {
 		fArr := make([]any, 0, len(opts.Files))
 		for _, f := range opts.Files {
-			fArr = append(fArr, []any{[]string{f.Path}, f.Filename})
+			if f.MimeType != "" {
+				fArr = append(fArr, []any{
+					[]any{f.Path, attachmentKindForMIME(f.MimeType), nil, f.MimeType},
+					f.Filename,
+					nil, nil, nil, nil, nil, nil,
+					[]int{0},
+				})
+			} else {
+				fArr = append(fArr, []any{[]string{f.Path}, f.Filename})
+			}
 		}
 		filesSlot = fArr
 	}
@@ -449,17 +490,20 @@ func (ac *AccountClient) streamGenerateLocked(
 		lineBuf          strings.Builder
 		inOuterArray     bool
 		frameScan        arrayScan
-		cid, rid         string
-		asyncVideoCID    string
-		asyncVideoRefCID string
-		videoToolActive  bool
-		frameCount       int
-		lastActivity     string
-		lastText         string
-		lastThoughts     string
-		lastMediaCount   int
-		sawCandidate     bool
-		sawDone          bool
+		cid, rid           string
+		firstRCID          string
+		asyncVideoCID      string
+		asyncVideoRefCID   string
+		videoToolActive    bool
+		frameCount         int
+		lastActivity       string
+		lastText           string
+		lastThoughts       string
+		lastMediaCount     int
+		sawCandidate       bool
+		sawDone            bool
+		sawGeneratedVideo  bool
+		sawFinalVideoReply bool
 		sawContextToken  bool
 		sawStreamEnd     bool
 		stoppedEarly     bool
@@ -514,8 +558,17 @@ func (ac *AccountClient) streamGenerateLocked(
 		}
 		progress := false
 		for _, f := range parsed.Frames {
+			if firstRCID == "" && f.RCID != "" {
+				firstRCID = f.RCID
+			}
+			if len(f.GeneratedVideos) > 0 {
+				sawGeneratedVideo = true
+			}
 			if f.Done {
 				sawDone = true
+				if len(f.GeneratedVideos) > 0 || !isAsyncVideoPlaceholderText(f.Text) {
+					sawFinalVideoReply = true
+				}
 			}
 			trimText := strings.TrimSpace(f.Text)
 			trimThoughts := strings.TrimSpace(f.Thoughts)
@@ -561,7 +614,7 @@ func (ac *AccountClient) streamGenerateLocked(
 			}
 		}
 		grounding = MergeGroundingSources(grounding, parsed.GroundingSources)
-		if onFrame != nil && (len(parsed.Frames) > 0 || parsed.AnsweredModelID != "" || parsed.MediaToolActive || parsed.Activity != "" || parsed.CID != "" || parsed.RID != "" || parsed.ContextToken != "") {
+		if onFrame != nil && (len(parsed.Frames) > 0 || parsed.AnsweredModelID != "" || parsed.MediaToolActive || parsed.Activity != "" || parsed.Action != nil || parsed.FailureReply || parsed.CID != "" || parsed.RID != "" || parsed.ContextToken != "") {
 			return onFrame(parsed)
 		}
 		return nil
@@ -667,7 +720,7 @@ func (ac *AccountClient) streamGenerateLocked(
 			return nil, noFrameStallError(firstFrameTimeout, res.Headers)
 		}
 		frameWatch.Disarm()
-		if frameCount == 0 && asyncVideoCID != "" {
+		if asyncVideoCID != "" && !sawGeneratedVideo && !sawFinalVideoReply {
 			// If the temporary flag was set (inner[45]=1), Google does not persist the
 			// conversation, so hNvQHb polling cannot see it. Re-run once with the flag
 			// off and clean up the conversation afterward. The predicate is the same
@@ -681,7 +734,7 @@ func (ac *AccountClient) streamGenerateLocked(
 				}
 				return retryRes, retryErr
 			}
-			polled, pollErr := ac.pollAsyncVideoGenerationLocked(ctx, sc, cookie, at, bl, fSid, lang, asyncVideoCID)
+			polled, pollErr := ac.pollAsyncVideoGenerationLocked(ctx, sc, cookie, at, bl, fSid, lang, asyncVideoCID, rid, firstRCID)
 			if pollErr != nil {
 				if opts.Temporary {
 					go ac.deleteConversationAsync(asyncVideoCID)
@@ -886,7 +939,7 @@ func (a *arrayScan) end(s string) int {
 func (ac *AccountClient) pollAsyncVideoGenerationLocked(
 	ctx context.Context,
 	sc *transport.StealthClient,
-	cookie, at, bl, fSid, lang, cid string,
+	cookie, at, bl, fSid, lang, cid, rid, preferredRCID string,
 ) (*LineParseResult, error) {
 	pollCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
@@ -973,15 +1026,28 @@ func (ac *AccountClient) pollAsyncVideoGenerationLocked(
 				continue
 			}
 			ac.absorbAndPersistCookiesWithGen(res.SetCookies, startGen, true)
-			parsed, parseErr := ParseConversationPollResponse(res.Body)
+			parsed, parseErr := ParseConversationPollResponseForRID(res.Body, rid)
 			if parseErr != nil {
 				return nil, parseErr
 			}
 			if parsed != nil && len(parsed.Frames) > 0 {
-				f := parsed.Frames[0]
-				if len(f.GeneratedVideos) > 0 || (f.Done && strings.TrimSpace(f.Text) != "" && !strings.Contains(strings.ToLower(f.Text), "generating your video")) {
-					f.Done = true
-					parsed.Frames[0] = f
+				var chosen *Frame
+				for i := range parsed.Frames {
+					f := parsed.Frames[i]
+					if len(f.GeneratedVideos) == 0 && (!f.Done || isAsyncVideoPlaceholderText(f.Text)) {
+						continue
+					}
+					if chosen == nil || (preferredRCID != "" && f.RCID == preferredRCID) {
+						copyFrame := f
+						chosen = &copyFrame
+						if preferredRCID != "" && f.RCID == preferredRCID {
+							break
+						}
+					}
+				}
+				if chosen != nil {
+					chosen.Done = true
+					parsed.Frames = []Frame{*chosen}
 					return parsed, nil
 				}
 			}

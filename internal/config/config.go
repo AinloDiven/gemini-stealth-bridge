@@ -276,7 +276,7 @@ func FromEnv() *Config {
 	quotaPreflight := lookupEnum("BRIDGE_QUOTA_PREFLIGHT", "strict", []string{"strict", "advisory", "off"})
 	tlsExtOrder := lookupEnum("BRIDGE_TLS_EXT_ORDER", "fixed", []string{"fixed", "random"})
 	protocolMode := lookupEnum("BRIDGE_PROTOCOL_MODE", "bridge", []string{"bridge", "web"})
-	personalContext := lookupEnum("BRIDGE_PERSONAL_CONTEXT", "auto", []string{"auto", "off", "on"})
+	personalContext := lookupEnum("BRIDGE_PERSONAL_CONTEXT", "on", []string{"auto", "off", "on"})
 	accountStrategy := lookupEnum("BRIDGE_ACCOUNT_STRATEGY", "rotate", []string{"rotate", "lru", "fill-first"})
 	accountPriority := parseCSVList(lookup("BRIDGE_ACCOUNT_PRIORITY"))
 	ipv6Default := "auto"

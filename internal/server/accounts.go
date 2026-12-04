@@ -1975,6 +1975,10 @@ func (s *Server) prepareGeneration(
 	case 2:
 		effortStr = "high"
 	}
+	personalContext := cfg.PersonalContext
+	if tempReq {
+		personalContext = "off"
+	}
 	opts := gemini.StreamOptions{
 		Model:           model,
 		ThinkingLevel:   thinkLvl,
@@ -1983,7 +1987,7 @@ func (s *Server) prepareGeneration(
 		DisableTools:    false,
 		HasTools:        hasTools,
 		ProtocolMode:    cfg.ProtocolMode,
-		PersonalContext: cfg.PersonalContext,
+		PersonalContext: personalContext,
 		NoFrameTimeout:  noFrameTimeoutForAttempt(cfg, *model, effortStr),
 	}
 

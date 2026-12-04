@@ -980,14 +980,20 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 					if !selected {
 						candidateID = frame.RCID
 						selected = true
-					}
-					if frame.RCID != candidateID {
-						continue
+					} else if frame.RCID != candidateID {
+						if len(frame.GeneratedVideos) > 0 && len(lastVideos) == 0 && text == "" && sentText == "" {
+							candidateID = frame.RCID
+						} else {
+							continue
+						}
 					}
 					attemptStateMu.Lock()
 					s.rewriteFrameMedia(ctx, account.ID, &frame)
 					if len(frame.GeneratedImages) > 0 || len(frame.GeneratedVideos) > 0 {
 						mediaToolUsed = true
+						if !isStructuredMediaMode(ctx) {
+							frame.Text = appendMediaMarkdown(frame.Text, frame.GeneratedImages, frame.GeneratedVideos)
+						}
 						if len(frame.GeneratedImages) > 0 {
 							lastImages = frame.GeneratedImages
 						}
@@ -1076,7 +1082,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 							if hasTools && sentText == "" && toolbridge.IsToolProtocolRefusal(clean) {
 								return transport.NewUpstreamError(toolbridge.RefusalErrorText, 502, "tool_call_error", nil, nil)
 							}
-							if !hasTools {
+							if !hasTools && !mediaToolUsed {
 								visible, hit := prep.limits.visibleAfter(clean, len(sentText))
 								if hit != "" {
 									limitFinish, limitedText = hit, visible
@@ -1166,18 +1172,19 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 					s.refreshQuotaAsync(account, c)
 				}
 			}
-			if len(opts.Metadata) > 0 {
+			if len(opts.Metadata) > 0 && !mediaToolUsed {
 				if cacheKey != "" && shouldEvictSessionCacheOnError(errCode, errStatus) {
 					s.deleteSessionCache(cacheKey)
 					cacheKey = ""
 				}
-				if bindKey != "" && (shouldEvictSessionCacheOnError(errCode, errStatus) || (errCode == "client_cancelled" && !selected)) {
+				silentCancel := errCode == "client_cancelled" && servedID == "" && text == "" && thoughts == ""
+				if bindKey != "" && (shouldEvictSessionCacheOnError(errCode, errStatus) || silentCancel) {
 					s.deleteSessionBinding(bindKey)
 				}
 			}
 
 			payloadCommitted := func() bool {
-				return sentText != "" || messageAdded
+				return sentText != "" || messageAdded || mediaToolUsed
 			}
 			responseCommitted := func() bool {
 				streamMu.Lock()

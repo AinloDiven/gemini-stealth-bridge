@@ -31,6 +31,16 @@ type GeneratedVideo struct {
 	MimeType     string `json:"mimeType,omitempty"`
 }
 
+// ActionStatus carries the upstream tool/thinking progress card from field 7
+// (or its field-12 mirror), verbatim from the wire.
+type ActionStatus struct {
+	ThinkingTitle  string
+	ToolID         string
+	ToolTitle      string
+	StatusTemplate string
+	BranchTitle    string
+}
+
 // Frame is a single parsed candidate frame from a wrb.fr envelope.
 type Frame struct {
 	RCID               string            `json:"rcid"`
@@ -64,9 +74,11 @@ type LineParseResult struct {
 	// arrive in different envelopes, in either order.
 	AsyncVideoRefCID string
 	MediaToolActive  bool
+	FailureReply     bool
 	StreamEnd        bool
 	Frames           []Frame
 	GroundingSources []GroundingSource
+	Action           *ActionStatus
 }
 
 var (
@@ -150,6 +162,11 @@ var (
 	// host is always a placeholder.
 	cardContentRe                 = regexp.MustCompile(`(?i)^https?://googleusercontent\.com/card_content/\d+$`)
 	googleGenContentPlaceholderRe = regexp.MustCompile(`(?i)https?://googleusercontent\.com/(?:[\w-]+/)+[\w-]+`)
+	trailingPlaceholderRe         = regexp.MustCompile(`(?i)https?://(?:googleusercontent\.com(?:/[\w/-]*)?)?$`)
+	trailingAutoLinkRe            = regexp.MustCompile(`\[https?://[^\s\]]+\]\(https?://[^\s)]+\)$`)
+	trailingOpenLinkRe            = regexp.MustCompile(`\[https?://[^\s\]]*(?:\]\([^)]*)?$`)
+	trailingBareURLRe             = regexp.MustCompile(`https?://[^\s)\]>` + "`" + `"'<]+$`)
+	trailingCiteRe                = regexp.MustCompile(`\[(?:c(?:i(?:t(?:e(?:_[a-z]*|:[^\]\n]*)?)?)?)?)?$`)
 	closedThinkBlockRe            = regexp.MustCompile("(?is)(?:<(think|thinking|thought)(?:\\s[^>]*)?>\\s*([\\s\\S]*?)</(?:think|thinking|thought)\\s*>|```(?:thinking|thought)\\b[^\\n]*\\s*([\\s\\S]*?)```)\\s*")
 	codeEventBlockRe              = regexp.MustCompile("(?is)```[a-z0-9_+-]*\\?code_(?:reference|stdout|stderr)&code_event_index=\\d+\\s*([\\s\\S]*?)```\\s*")
 	openThinkStartRe              = regexp.MustCompile("(?is)^\\s*(?:<(?:think|thinking|thought)(?:\\s[^>]*)?>|```(?:thinking|thought)\\b|```[a-z0-9_+-]*\\?code_(?:reference|stdout|stderr)&code_event_index=\\d+)[\\s\\S]*$")
@@ -185,6 +202,17 @@ const (
 	geminiErrorReplyMaxChars         = 200
 	geminiErrorReplyAnywhereMaxChars = 400
 )
+
+// TrimUnstableStreamTail trims incomplete trailing placeholder URLs or
+// mid-stream auto-links that Gemini Web may rewrite on subsequent frames.
+func TrimUnstableStreamTail(s string) string {
+	for _, re := range []*regexp.Regexp{trailingPlaceholderRe, trailingAutoLinkRe, trailingOpenLinkRe, trailingBareURLRe, trailingCiteRe} {
+		if loc := re.FindStringIndex(s); loc != nil {
+			return s[:loc[0]]
+		}
+	}
+	return s
+}
 
 // GeminiErrorReply returns the matched canned error sentence if text is one of
 // Gemini Web's silent HTTP-200 failure replies, or "" if text is a genuine answer.
@@ -789,6 +817,38 @@ func ParseFrameLine(line string) (*LineParseResult, error) {
 		if rawCtx, ok := jspbField(pj, 25).(string); ok && rawCtx != "" {
 			res.ContextToken = rawCtx
 		}
+		if flag := jspbField(pj, 31); flag != nil {
+			switch v := flag.(type) {
+			case bool:
+				res.FailureReply = res.FailureReply || v
+			case float64:
+				res.FailureReply = res.FailureReply || v != 0
+			}
+		}
+
+		if action := parseActionStatus(pj); action != nil {
+			res.Action = action
+			if res.Activity == "" {
+				if action.BranchTitle != "" {
+					res.Activity = action.BranchTitle
+				} else if action.ThinkingTitle != "" {
+					res.Activity = action.ThinkingTitle
+				}
+			}
+			switch action.ToolID {
+			case "video_generation":
+				res.VideoToolActive = true
+				res.MediaToolActive = true
+				if res.CID != "" {
+					res.AsyncVideoCID = res.CID
+				}
+				if action.BranchTitle != "" {
+					res.AsyncVideoStatus = action.BranchTitle
+				}
+			case "image_generation", "music_gen":
+				res.MediaToolActive = true
+			}
+		}
 
 		var answeredID, answeredLabel string
 		if rawID, ok := jspbField(pj, 39).(string); ok && hex16Re.MatchString(rawID) {
@@ -962,43 +1022,6 @@ func parseCandidateSlice(c []any, answeredID, answeredLabel string) (Frame, bool
 
 	grounding := extractGroundingSources(c)
 
-	var mdParts []string
-	for _, img := range images {
-		if strings.Contains(text, img.URL) {
-			continue
-		}
-		alt := img.Title
-		if alt == "" {
-			alt = img.Alt
-		}
-		if alt == "" {
-			alt = "Generated Image"
-		}
-		mdParts = append(mdParts, fmt.Sprintf("![%s](%s)\n\n[Download Image (%s)](%s)", alt, img.URL, alt, img.URL))
-	}
-	for _, vid := range videos {
-		if strings.Contains(text, vid.URL) {
-			continue
-		}
-		title := vid.Title
-		if title == "" {
-			title = "Generated Video"
-		}
-		if vid.ThumbnailURL != "" {
-			mdParts = append(mdParts, fmt.Sprintf("[![%s](%s)](%s)\n\n[Download Video (%s)](%s)", title, vid.ThumbnailURL, vid.URL, title, vid.URL))
-		} else {
-			mdParts = append(mdParts, fmt.Sprintf("[Download Video (%s)](%s)", title, vid.URL))
-		}
-	}
-	if len(mdParts) > 0 {
-		joined := strings.Join(mdParts, "\n\n")
-		if strings.TrimSpace(text) == "" {
-			text = joined
-		} else {
-			text = strings.TrimSpace(text) + "\n\n" + joined
-		}
-	}
-
 	return Frame{
 		RCID:               rcid,
 		Text:               text,
@@ -1012,9 +1035,98 @@ func parseCandidateSlice(c []any, answeredID, answeredLabel string) (Frame, bool
 	}, true
 }
 
+func parseActionStatus(pj []any) *ActionStatus {
+	var primary, mirror []any
+	if arr, ok := jspbField(pj, 6).([]any); ok {
+		primary = arr
+	}
+	if len(primary) == 0 {
+		if slot2, ok := jspbField(pj, 2).(map[string]any); ok {
+			primary, _ = slot2["7"].([]any)
+		}
+	}
+	if slot11 := jspbField(pj, 11); slot11 != nil {
+		mirror, _ = jspbSubField(slot11, 0).([]any)
+	}
+	if len(primary) == 0 && len(mirror) == 0 {
+		return nil
+	}
+	out := &ActionStatus{}
+	if title := firstActionString(jspbField(primary, 5)); title != "" {
+		out.ThinkingTitle = title
+	} else if title := firstActionString(jspbField(mirror, 5)); title != "" {
+		out.ThinkingTitle = title
+	}
+
+	toolAction := primary
+	toolArr, _ := jspbField(primary, 1).([]any)
+	if len(toolArr) == 0 {
+		toolAction = mirror
+		toolArr, _ = jspbField(mirror, 1).([]any)
+	}
+	if len(toolArr) > 0 {
+		out.ToolID = firstActionString(jspbField(toolArr, 0))
+		if out.ToolID == "data_analysis_tool" && isImageGenerationTool(toolArr) {
+			out.ToolID = "image_generation"
+		}
+		if meta, ok := jspbField(toolArr, 1).([]any); ok {
+			out.ToolTitle = firstActionString(jspbField(meta, 2))
+			out.StatusTemplate = firstActionString(jspbField(meta, 5))
+		}
+		out.BranchTitle = firstActionString(jspbField(toolAction, 0))
+	}
+	if out.BranchTitle == "" {
+		out.BranchTitle = firstActionString(jspbField(primary, 0))
+	}
+	if out.BranchTitle == "" {
+		out.BranchTitle = firstActionString(jspbField(mirror, 0))
+	}
+	out.StatusTemplate = interpolateToolName(out.StatusTemplate, out.ToolTitle)
+	out.BranchTitle = interpolateToolName(out.BranchTitle, out.ToolTitle)
+	if strings.Contains(out.ThinkingTitle, "{tool_logo_placeholder}") || strings.Contains(out.ThinkingTitle, "{tool_name_placeholder}") {
+		out.ThinkingTitle = ""
+	}
+	if out.ThinkingTitle == "" && out.ToolID == "" && out.ToolTitle == "" && out.StatusTemplate == "" && out.BranchTitle == "" {
+		return nil
+	}
+	return out
+}
+
+func isImageGenerationTool(toolArr []any) bool {
+	mode, ok := jspbSubField(jspbSubField(jspbSubField(jspbField(toolArr, 3), 1), 7), 0).(float64)
+	return ok && int(mode) == 20
+}
+
+func interpolateToolName(s, toolTitle string) string {
+	if !strings.Contains(s, "{tool_name_placeholder}") {
+		return s
+	}
+	return strings.TrimSpace(strings.ReplaceAll(s, "{tool_name_placeholder}", strings.TrimSpace(toolTitle)))
+}
+
+func firstActionString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case []any:
+		for _, item := range x {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
 // ParseConversationPollResponse parses an hNvQHb batchexecute response payload
 // when polling for an asynchronous video generation turn.
 func ParseConversationPollResponse(body string) (*LineParseResult, error) {
+	return ParseConversationPollResponseForRID(body, "")
+}
+
+// ParseConversationPollResponseForRID parses an hNvQHb batchexecute response
+// payload, preferring the turn matching targetRID when present.
+func ParseConversationPollResponseForRID(body, targetRID string) (*LineParseResult, error) {
 	for _, rawLine := range strings.Split(body, "\n") {
 		s := strings.TrimSpace(rawLine)
 		if !strings.HasPrefix(s, "[[") || !strings.Contains(s, "hNvQHb") {
@@ -1046,8 +1158,8 @@ func ParseConversationPollResponse(body string) (*LineParseResult, error) {
 			if !ok || len(turns) == 0 {
 				continue
 			}
-			turn, ok := turns[0].([]any)
-			if !ok || len(turn) <= 3 {
+			turn := selectPolledTurn(turns, targetRID)
+			if len(turn) <= 3 {
 				continue
 			}
 			res := &LineParseResult{}
@@ -1076,6 +1188,34 @@ func ParseConversationPollResponse(body string) (*LineParseResult, error) {
 		}
 	}
 	return nil, nil
+}
+
+func selectPolledTurn(turns []any, targetRID string) []any {
+	if len(turns) == 0 {
+		return nil
+	}
+	if targetRID != "" {
+		sawAnyRID := false
+		for _, tAny := range turns {
+			t, ok := tAny.([]any)
+			if !ok || len(t) == 0 {
+				continue
+			}
+			if ids, ok := t[0].([]any); ok && len(ids) > 1 {
+				if rid, _ := ids[1].(string); rid != "" {
+					sawAnyRID = true
+					if rid == targetRID {
+						return t
+					}
+				}
+			}
+		}
+		if sawAnyRID {
+			return nil
+		}
+	}
+	first, _ := turns[0].([]any)
+	return first
 }
 
 func extractGeneratedImages(c []any) []GeneratedImage {

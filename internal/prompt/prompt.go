@@ -26,7 +26,7 @@ import (
 )
 
 var (
-	dataURLImageRe          = regexp.MustCompile(`^data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$`)
+	dataURLRe               = regexp.MustCompile(`^data:([a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+)(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$`)
 	nonAlphaNumRe           = regexp.MustCompile(`[^a-z0-9]`)
 	fencedToolCallRe        = regexp.MustCompile("(?is)```(?:json)?\\s*\\{\\s*\"(?:tool_calls|toolCalls|function_call)\"[\\s\\S]*?```")
 	trailingToolCallRe      = regexp.MustCompile(`(?s)\{\s*"(?:tool_calls|toolCalls|function_call)"[\s\S]*$`)
@@ -113,9 +113,88 @@ type FlattenStats struct {
 	ToolSchemaBytes int `json:"toolSchemaBytes"`
 }
 
+var audioFormatMIME = map[string]string{
+	"mp3":  "audio/mpeg",
+	"mpeg": "audio/mpeg",
+	"wav":  "audio/wav",
+	"ogg":  "audio/ogg",
+	"oga":  "audio/ogg",
+	"opus": "audio/ogg",
+	"flac": "audio/flac",
+	"m4a":  "audio/mp4",
+	"mp4":  "audio/mp4",
+	"aac":  "audio/aac",
+	"webm": "audio/webm",
+}
+
+var mimeToExt = map[string]string{
+	"image/jpeg":      "jpg",
+	"image/png":       "png",
+	"image/gif":       "gif",
+	"image/webp":      "webp",
+	"audio/mpeg":      "mp3",
+	"audio/wav":       "wav",
+	"audio/ogg":       "ogg",
+	"audio/flac":      "flac",
+	"audio/mp4":       "m4a",
+	"audio/aac":       "aac",
+	"audio/webm":      "webm",
+	"video/mp4":       "mp4",
+	"video/webm":      "webm",
+	"video/quicktime": "mov",
+	"application/pdf": "pdf",
+	"text/plain":      "txt",
+	"text/markdown":   "md",
+	"text/csv":        "csv",
+	"application/json": "json",
+}
+
+func defaultAttachmentFilename(mimeType string, index int) string {
+	ext := mimeToExt[mimeType]
+	if ext == "" {
+		if _, sub, ok := strings.Cut(mimeType, "/"); ok {
+			if cleaned := nonAlphaNumRe.ReplaceAllString(strings.ToLower(sub), ""); cleaned != "" {
+				ext = cleaned
+			}
+		}
+	}
+	if ext == "" {
+		ext = "bin"
+	}
+	prefix := "file"
+	switch {
+	case strings.HasPrefix(mimeType, "image/"):
+		prefix = "image"
+	case strings.HasPrefix(mimeType, "audio/"):
+		prefix = "audio"
+	case strings.HasPrefix(mimeType, "video/"):
+		prefix = "video"
+	}
+	return fmt.Sprintf("%s_%d.%s", prefix, index+1, ext)
+}
+
+func normalizeAttachmentMIME(raw string) string {
+	m := strings.ToLower(strings.TrimSpace(raw))
+	if semi := strings.IndexByte(m, ';'); semi >= 0 {
+		m = strings.TrimSpace(m[:semi])
+	}
+	if m == "application/ogg" {
+		return "audio/ogg"
+	}
+	return m
+}
+
 // ParseDataURLImage decodes a data:image/...;base64,... URL into an AttachmentPart.
 func ParseDataURLImage(rawURL string, index int) *AttachmentPart {
-	m := dataURLImageRe.FindStringSubmatch(strings.TrimSpace(rawURL))
+	att := parseDataURLAttachment(rawURL, "", "", index)
+	if att == nil || !strings.HasPrefix(att.ContentType, "image/") {
+		return nil
+	}
+	return att
+}
+
+func parseDataURLAttachment(rawURL, fallbackMIME, filename string, index int) *AttachmentPart {
+	m := dataURLRe.FindStringSubmatch(strings.TrimSpace(rawURL))
 	if len(m) < 3 {
 		return nil
 	}
@@ -124,83 +203,142 @@ func ParseDataURLImage(rawURL string, index int) *AttachmentPart {
 	if err != nil || len(data) == 0 {
 		return nil
 	}
-	contentType, ext := DetectImageMIME(data, strings.ToLower(m[1]))
-	return &AttachmentPart{
-		Data:        data,
-		ContentType: contentType,
-		Filename:    fmt.Sprintf("image_%d.%s", index+1, ext),
+	contentType := normalizeAttachmentMIME(m[1])
+	if contentType == "" {
+		contentType = normalizeAttachmentMIME(fallbackMIME)
 	}
+	return buildBinaryAttachment(data, contentType, filename, index)
+}
+
+func buildBinaryAttachment(data []byte, contentType, filename string, index int) *AttachmentPart {
+	if len(data) == 0 {
+		return nil
+	}
+	contentType = normalizeAttachmentMIME(contentType)
+	if contentType == "" || strings.HasPrefix(contentType, "image/") {
+		if detected, ext := rasterImageMIME(data); detected != "" {
+			if filename == "" {
+				filename = fmt.Sprintf("image_%d.%s", index+1, ext)
+			}
+			return &AttachmentPart{Data: data, ContentType: detected, Filename: filename}
+		}
+	}
+	if contentType == "" {
+		contentType = normalizeAttachmentMIME(http.DetectContentType(data))
+	}
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	if filename == "" {
+		filename = defaultAttachmentFilename(contentType, index)
+	}
+	return &AttachmentPart{Data: data, ContentType: contentType, Filename: filename}
+}
+
+func firstNonEmptyString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+func extractNestedPart(part map[string]any, nestedKeys []string, rawKeys []string) (raw, mimeType, filename string, sub map[string]any) {
+	sub = part
+	for _, k := range nestedKeys {
+		if s, ok := part[k].(string); ok && strings.TrimSpace(s) != "" {
+			raw = strings.TrimSpace(s)
+			break
+		}
+		if m, ok := part[k].(map[string]any); ok {
+			sub = m
+			break
+		}
+	}
+	if raw == "" {
+		raw = firstNonEmptyString(sub, rawKeys...)
+	}
+	if raw == "" && sub != nil {
+		raw = firstNonEmptyString(part, rawKeys...)
+	}
+	mimeType = firstNonEmptyString(sub, "mime_type", "mimeType", "mediaType")
+	if mimeType == "" {
+		mimeType = firstNonEmptyString(part, "mime_type", "mimeType", "mediaType")
+	}
+	filename = firstNonEmptyString(sub, "filename", "name")
+	if filename == "" {
+		filename = firstNonEmptyString(part, "filename", "name")
+	}
+	return raw, mimeType, filename, sub
 }
 
 func extractSingleImagePart(part map[string]any, index int) *AttachmentPart {
 	if part == nil {
 		return nil
 	}
-	fromURL := func(rawURL, fallbackMIME string) *AttachmentPart {
-		u := strings.TrimSpace(rawURL)
+	fromURLOrBase64 := func(raw, fallbackMIME, filename string) *AttachmentPart {
+		u := strings.TrimSpace(raw)
 		if u == "" {
 			return nil
 		}
-		if strings.HasPrefix(strings.ToLower(u), "data:") {
-			return ParseDataURLImage(u, index)
+		low := strings.ToLower(u)
+		if strings.HasPrefix(low, "data:") {
+			return parseDataURLAttachment(u, fallbackMIME, filename, index)
 		}
-		if strings.HasPrefix(strings.ToLower(u), "https://") || strings.HasPrefix(strings.ToLower(u), "http://") {
-			mime, ext := DetectImageMIME(nil, fallbackMIME)
-			return &AttachmentPart{
-				RemoteURL:   u,
-				ContentType: mime,
-				Filename:    fmt.Sprintf("image_%d.%s", index+1, ext),
+		if strings.HasPrefix(low, "https://") || strings.HasPrefix(low, "http://") {
+			ct := normalizeAttachmentMIME(fallbackMIME)
+			if filename == "" && ct != "" {
+				filename = defaultAttachmentFilename(ct, index)
 			}
+			return &AttachmentPart{RemoteURL: u, ContentType: ct, Filename: filename}
 		}
-		return nil
+		b64Clean := whitespaceCollapse.ReplaceAllString(u, "")
+		data, err := base64.StdEncoding.DecodeString(b64Clean)
+		if err != nil || len(data) == 0 {
+			return nil
+		}
+		return buildBinaryAttachment(data, fallbackMIME, filename, index)
 	}
 
 	pType, _ := part["type"].(string)
 	switch pType {
-	case "image_url", "input_image":
-		var rawURL, mime string
-		if s, ok := part["image_url"].(string); ok {
-			rawURL = s
-		} else if sub, ok := part["image_url"].(map[string]any); ok {
-			rawURL, _ = sub["url"].(string)
-			mime, _ = sub["mime_type"].(string)
+	case "image_url", "input_image", "image":
+		raw, mimeType, filename, _ := extractNestedPart(part, []string{"image_url"}, []string{"url", "data"})
+		if mimeType == "" && pType == "image" && !strings.HasPrefix(strings.ToLower(raw), "data:") && !strings.HasPrefix(strings.ToLower(raw), "http") {
+			mimeType = "image/png"
 		}
-		if rawURL == "" {
-			rawURL, _ = part["url"].(string)
-		}
-		if mime == "" {
-			mime, _ = part["mime_type"].(string)
-		}
-		return fromURL(rawURL, mime)
-	case "image":
-		var rawURL string
-		if s, ok := part["image_url"].(string); ok {
-			rawURL = s
-		} else if sub, ok := part["image_url"].(map[string]any); ok {
-			rawURL, _ = sub["url"].(string)
-		}
-		if rawURL == "" {
-			rawURL, _ = part["url"].(string)
-		}
-		mime, _ := part["mediaType"].(string)
-		if mime == "" {
-			mime, _ = part["mimeType"].(string)
-		}
-		if mime == "" {
-			mime, _ = part["mime_type"].(string)
-		}
-		if rawURL != "" {
-			return fromURL(rawURL, mime)
-		}
-		if dataStr, ok := part["data"].(string); ok && dataStr != "" {
-			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(dataStr)), "data:") {
-				return fromURL(dataStr, mime)
+		return fromURLOrBase64(raw, mimeType, filename)
+
+	case "input_audio", "audio":
+		raw, mimeType, filename, sub := extractNestedPart(part, []string{"input_audio", "audio"}, []string{"data", "url"})
+		if mimeType == "" {
+			if format := strings.ToLower(firstNonEmptyString(sub, "format")); format != "" {
+				if mapped := audioFormatMIME[format]; mapped != "" {
+					mimeType = mapped
+				} else {
+					mimeType = "audio/" + format
+				}
 			}
-			if mime == "" {
-				mime = "image/png"
-			}
-			return fromURL(fmt.Sprintf("data:%s;base64,%s", mime, dataStr), mime)
 		}
+		if mimeType == "" {
+			mimeType = "audio/wav"
+		}
+		return fromURLOrBase64(raw, mimeType, filename)
+
+	case "video_url", "input_video", "video":
+		raw, mimeType, filename, _ := extractNestedPart(part, []string{"video_url", "video"}, []string{"url", "data"})
+		if mimeType == "" {
+			mimeType = "video/mp4"
+		}
+		return fromURLOrBase64(raw, mimeType, filename)
+
+	case "file", "input_file", "document":
+		raw, mimeType, filename, _ := extractNestedPart(part, []string{"file", "document"}, []string{"file_data", "data", "url"})
+		if mimeType == "" && (strings.HasPrefix(strings.ToLower(raw), "http://") || strings.HasPrefix(strings.ToLower(raw), "https://")) {
+			mimeType = "application/octet-stream"
+		}
+		return fromURLOrBase64(raw, mimeType, filename)
 	}
 	return nil
 }
@@ -270,12 +408,10 @@ func isPublicImageAddress(addr netip.Addr) bool {
 	return true
 }
 
-// FetchRemoteImage downloads an HTTP(S) raster image with SSRF protection and a 20 MiB cap.
-// BRIDGE_ALLOW_PRIVATE_IMAGE_URLS=1 disables address checks for trusted callers only.
-func FetchRemoteImage(ctx context.Context, rawURL string, index int) (*AttachmentPart, error) {
+func fetchRemoteBytes(ctx context.Context, rawURL, accept string, maxBytes int64) ([]byte, string, error) {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, transport.NewUpstreamError("invalid remote image URL", 400, "invalid_request_error", nil, err)
+		return nil, "", transport.NewUpstreamError("invalid remote attachment URL", 400, "invalid_request_error", nil, err)
 	}
 	allowPrivate := os.Getenv("BRIDGE_ALLOW_PRIVATE_IMAGE_URLS") == "1"
 	dialer := &net.Dialer{
@@ -295,7 +431,7 @@ func FetchRemoteImage(ctx context.Context, rawURL string, index int) (*Attachmen
 				return fmt.Errorf("unresolved IP %s", host)
 			}
 			if !isPublicImageAddress(addr) {
-				return fmt.Errorf("blocked private or special-use image address %s", addr)
+				return fmt.Errorf("blocked private or special-use address %s", addr)
 			}
 			return nil
 		},
@@ -307,7 +443,7 @@ func FetchRemoteImage(ctx context.Context, rawURL string, index int) (*Attachmen
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
-				return fmt.Errorf("too many image redirects")
+				return fmt.Errorf("too many redirects")
 			}
 			if req.URL == nil || (req.URL.Scheme != "https" && req.URL.Scheme != "http") {
 				return fmt.Errorf("unsupported redirect scheme")
@@ -321,26 +457,35 @@ func FetchRemoteImage(ctx context.Context, rawURL string, index int) (*Attachmen
 	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
-		return nil, transport.NewUpstreamError("invalid remote image request", 400, "invalid_request_error", nil, err)
+		return nil, "", transport.NewUpstreamError("invalid remote attachment request", 400, "invalid_request_error", nil, err)
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36")
-	req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/png,image/jpeg,image/gif,image/bmp,image/tiff,image/heic")
+	req.Header.Set("Accept", accept)
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, transport.NewUpstreamError("failed to fetch remote image: "+err.Error(), 400, "invalid_request_error", nil, err)
+		return nil, "", transport.NewUpstreamError("failed to fetch remote attachment: "+err.Error(), 400, "invalid_request_error", nil, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, transport.NewUpstreamError(fmt.Sprintf("remote image returned HTTP %d", resp.StatusCode), 400, "invalid_request_error", nil, nil)
+		return nil, "", transport.NewUpstreamError(fmt.Sprintf("remote attachment returned HTTP %d", resp.StatusCode), 400, "invalid_request_error", nil, nil)
 	}
-	const maxImageBytes = 20 * 1024 * 1024
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageBytes+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil || len(data) == 0 {
-		return nil, transport.NewUpstreamError("remote image body is empty or unreadable", 400, "invalid_request_error", nil, err)
+		return nil, "", transport.NewUpstreamError("remote attachment body is empty or unreadable", 400, "invalid_request_error", nil, err)
 	}
-	if len(data) > maxImageBytes {
-		return nil, transport.NewUpstreamError("remote image exceeds 20MB limit", 400, "invalid_request_error", nil, nil)
+	if int64(len(data)) > maxBytes {
+		return nil, "", transport.NewUpstreamError(fmt.Sprintf("remote attachment exceeds %dMB limit", maxBytes>>20), 400, "invalid_request_error", nil, nil)
+	}
+	return data, normalizeAttachmentMIME(resp.Header.Get("Content-Type")), nil
+}
+
+// FetchRemoteImage downloads an HTTP(S) raster image with SSRF protection and a 20 MiB cap.
+// BRIDGE_ALLOW_PRIVATE_IMAGE_URLS=1 disables address checks for trusted callers only.
+func FetchRemoteImage(ctx context.Context, rawURL string, index int) (*AttachmentPart, error) {
+	data, _, err := fetchRemoteBytes(ctx, rawURL, "image/avif,image/webp,image/apng,image/png,image/jpeg,image/gif,image/bmp,image/tiff,image/heic", 20<<20)
+	if err != nil {
+		return nil, err
 	}
 	mime, ext := rasterImageMIME(data)
 	if mime == "" {
@@ -354,6 +499,32 @@ func FetchRemoteImage(ctx context.Context, rawURL string, index int) (*Attachmen
 		ContentType: mime,
 		Filename:    fmt.Sprintf("image_%d.%s", index+1, ext),
 	}, nil
+}
+
+// FetchRemoteAttachment downloads any HTTP(S) multimodal attachment with SSRF protection.
+// Image URLs keep strict raster-signature verification; audio/video/document URLs
+// resolve their MIME type from response headers, caller hints, or content sniffing.
+func FetchRemoteAttachment(ctx context.Context, rawURL, fallbackMIME, filename string, index int) (*AttachmentPart, error) {
+	fallbackMIME = normalizeAttachmentMIME(fallbackMIME)
+	if fallbackMIME == "" || strings.HasPrefix(fallbackMIME, "image/") {
+		att, err := FetchRemoteImage(ctx, rawURL, index)
+		if err == nil && filename != "" {
+			att.Filename = filename
+		}
+		return att, err
+	}
+	data, respMIME, err := fetchRemoteBytes(ctx, rawURL, "*/*", 50<<20)
+	if err != nil {
+		return nil, err
+	}
+	ct := respMIME
+	if ct == "" || ct == "application/octet-stream" {
+		ct = fallbackMIME
+	}
+	if index < 0 {
+		index = 0
+	}
+	return buildBinaryAttachment(data, ct, filename, index), nil
 }
 
 // BoundOldToolText middle-truncates text to a byte budget (excluding the marker),
@@ -1099,7 +1270,6 @@ func contentToText(content any, imageCounter *int) string {
 					parts = append(parts, t)
 				} else if extractSingleImagePart(m, *imageCounter) != nil {
 					*imageCounter++
-					parts = append(parts, fmt.Sprintf("[Attached image #%d]", *imageCounter))
 				}
 			}
 		}

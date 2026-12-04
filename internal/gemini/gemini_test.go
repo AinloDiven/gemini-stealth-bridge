@@ -1727,7 +1727,7 @@ func TestAuthUserSecondaryAccountIsolation(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
 		sess, _ := ac.acquireSession(ctx)
-		polled, err := ac.pollAsyncVideoGenerationLocked(ctx, sess.Client, ac.CookieHeader(), "at_u2", "boq_u2", "222", "en", "c_vid123")
+		polled, err := ac.pollAsyncVideoGenerationLocked(ctx, sess.Client, ac.CookieHeader(), "at_u2", "boq_u2", "222", "en", "c_vid123", "", "")
 		if err != nil || polled == nil || len(polled.Frames) == 0 {
 			t.Fatalf("pollAsyncVideoGenerationLocked failed: polled=%+v err=%v", polled, err)
 		}
@@ -2701,7 +2701,7 @@ func TestPollAsyncVideoGeneration_TimeoutReturns504UpstreamTimeout(t *testing.T)
 			t.Fatal(err)
 		}
 		ac := NewAccountClient("vid_to", "SAPISID=sap1", "", nil, nil)
-		_, err = ac.pollAsyncVideoGenerationLocked(context.Background(), sc, "SAPISID=sap1", "at", "bl", "fs", "en", "c_vid_to")
+		_, err = ac.pollAsyncVideoGenerationLocked(context.Background(), sc, "SAPISID=sap1", "at", "bl", "fs", "en", "c_vid_to", "", "")
 		var ue *transport.UpstreamError
 		if !errors.As(err, &ue) || ue.StatusCode != 504 || ue.Code != "upstream_timeout" {
 			t.Fatalf("expected 504 upstream_timeout, got %+v (%v)", ue, err)
@@ -2789,4 +2789,102 @@ func TestBuildInnerRequestTurnIndex(t *testing.T) {
 	checkTurn(StreamOptions{Turn: 3}, 0)
 	// With continuation metadata, Turn propagates to inner[17].
 	checkTurn(StreamOptions{Metadata: BuildContinuationMetadata("c_1", "r_1", "rc_1", "ctx_1"), Turn: 2}, 2)
+}
+
+func TestPhase2ParserGroundingDownloadAndReqID(t *testing.T) {
+	// 1. nextReqID wraps cleanly within 7-digit bounds.
+	ac := NewAccountClient("acct", "", "", nil, nil)
+	ac.reqCounter.Store(9900000)
+	if id := ac.nextReqID(); id < 100000 || id >= 10000000 {
+		t.Fatalf("nextReqID out of bounds after wrap: %d", id)
+	}
+
+	// 2. filterDownloadCookies strips host-only cookies while retaining core .google.com cookies.
+	gotCookie := filterDownloadCookies("OSID=hostonly; __Host-1PLSID=secret; __Secure-1PSID=ok1; SIDCC=ok2")
+	if strings.Contains(gotCookie, "OSID") || strings.Contains(gotCookie, "__Host-1PLSID") {
+		t.Fatalf("host-only cookies leaked: %q", gotCookie)
+	}
+	if !strings.Contains(gotCookie, "__Secure-1PSID=ok1") || !strings.Contains(gotCookie, "SIDCC=ok2") {
+		t.Fatalf("expected core cookies preserved, got %q", gotCookie)
+	}
+
+	// 3. ActionStatus parses data_analysis_tool mode 20 as image_generation and inner[31] sets FailureReply.
+	rawInner := `[null,["c_1","r_1"],null,null,[["rc_1",["错误"],null,null,null,null,null,null,[2]]],null,["正在生成图片",["data_analysis_tool",[null,null,"Imagen",null,null,"{tool_logo_placeholder} 正在用 {tool_name_placeholder} 生成"],null,[null,[null,null,null,null,null,null,null,[20]]]]],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,true]`
+	esc, _ := marshalJSONString(rawInner)
+	res, err := ParseFrameLine(`[["wrb.fr",null,` + esc + `]]`)
+	if err != nil {
+		t.Fatalf("ParseFrameLine failed: %v", err)
+	}
+	if !res.FailureReply {
+		t.Fatalf("expected FailureReply=true from inner[31]")
+	}
+	if res.Action == nil || res.Action.ToolID != "image_generation" || !strings.Contains(res.Action.StatusTemplate, "Imagen") {
+		t.Fatalf("unexpected ActionStatus: %+v", res.Action)
+	}
+
+	// 4. TrimUnstableStreamTail holds incomplete placeholder URLs, auto-links, and partial cite markers without touching complete [cite: 1].
+	if got := TrimUnstableStreamTail("Hello [cite: 1] https://googleusercontent.com/image_"); got != "Hello [cite: 1] " {
+		t.Fatalf("TrimUnstableStreamTail = %q", got)
+	}
+	if got := TrimUnstableStreamTail("See [https://10.9](https://10.9)"); got != "See " {
+		t.Fatalf("TrimUnstableStreamTail autolink = %q", got)
+	}
+	if got := TrimUnstableStreamTail("Result [cite: 1"); got != "Result " {
+		t.Fatalf("TrimUnstableStreamTail partial cite = %q", got)
+	}
+}
+
+func TestVerifyTokensSkipsAppFetchAndRIDVideoPoll(t *testing.T) {
+	// 1. Expired xsrfTTL revalidates via otAQ7b without calling /app.
+	var appCalls, batchCalls atomic.Int32
+	doer := &stubGeminiDoer{
+		fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+			u := req.URL.String()
+			switch {
+			case strings.Contains(u, "/app"):
+				appCalls.Add(1)
+				return &fhttp.Response{StatusCode: 500, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader("unexpected /app"))}, nil
+			case strings.Contains(u, "rpcids=otAQ7b"):
+				batchCalls.Add(1)
+				return &fhttp.Response{
+					StatusCode: 200,
+					Header:     fhttp.Header{},
+					Body:       io.NopCloser(strings.NewReader(")]}'\n\n" + `[["wrb.fr","otAQ7b","[[[]]]"]]` + "\n")),
+				}, nil
+			default:
+				return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader("[]"))}, nil
+			}
+		},
+	}
+	pool := transport.NewPool(transport.PoolOptions{ClientConfig: transport.ClientConfig{CustomDoer: doer}, MaxSessions: 2})
+	defer pool.Reset()
+	ac := NewAccountClient("reval_acct", "SAPISID=sap; __Secure-1PSID=psid", "", pool, cookies.NewRotator())
+	ac.SetTokens("at_live", "bl_live", "123")
+	ac.mu.Lock()
+	ac.bootstrappedAt = time.Now().Add(-30 * time.Minute)
+	ac.mu.Unlock()
+	if err := ac.PrewarmXSRF(context.Background()); err != nil {
+		t.Fatalf("PrewarmXSRF via otAQ7b failed: %v", err)
+	}
+	if appCalls.Load() != 0 || batchCalls.Load() != 1 {
+		t.Fatalf("expected 0 /app calls and 1 otAQ7b call, got app=%d batch=%d", appCalls.Load(), batchCalls.Load())
+	}
+
+	// 2. ParseConversationPollResponseForRID picks the matching RID turn and skips non-matching turns.
+	turnOld := `[["c_1","r_old"],null,null,[[["rc_old",["old answer"],null,null,null,null,null,null,[2]]]]]`
+	turnNew := `[["c_1","r_new"],null,null,[[["rc_new",["new answer"],null,null,null,null,null,null,[2]]]]]`
+	pollInner := `[[` + turnOld + `,` + turnNew + `]]`
+	esc, _ := marshalJSONString(pollInner)
+	pollBody := `[["wrb.fr","hNvQHb",` + esc + `]]`
+	res, err := ParseConversationPollResponseForRID(pollBody, "r_new")
+	if err != nil || res == nil || len(res.Frames) != 1 || res.RID != "r_new" || res.Frames[0].Text != "new answer" {
+		t.Fatalf("expected matching r_new turn, got res=%+v err=%v", res, err)
+	}
+	miss, err := ParseConversationPollResponseForRID(pollBody, "r_missing")
+	if err != nil || miss != nil {
+		t.Fatalf("expected nil when targetRID absent among known RIDs, got res=%+v err=%v", miss, err)
+	}
+	if !isAsyncVideoPlaceholderText("正在为您生成视频...") || isAsyncVideoPlaceholderText("Here is your video!") {
+		t.Fatalf("unexpected isAsyncVideoPlaceholderText result")
+	}
 }

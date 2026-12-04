@@ -110,6 +110,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 	hasher := prep.hasher
 	cacheKey := prep.cacheKey
 	bindKey := prep.bindKey
+	structuredMedia := isStructuredMediaMode(ctx)
 	cacheUsed := cacheKey != "" || len(opts.Metadata) > 0
 	cfg := s.cfgSnapshot()
 	cmplID := "chatcmpl-" + randomHex(8)
@@ -143,6 +144,8 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 	lastUpstreamStatus := 0
 	lastRetryReason := ""
 	var streamMu sync.Mutex
+	var pendingActions []map[string]any
+	var lastActionJSON string
 	flusher, _ := w.(http.Flusher)
 
 	// markPhase records a phase timestamp once, in milliseconds from request
@@ -221,6 +224,45 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 		emitLocked(delta, finish, usage)
 	}
 
+	emitExtLocked := func(field string, value any) {
+		if handlerDone.Load() || value == nil {
+			return
+		}
+		_, _ = w.Write(marshalExtensionSSE(cmplID, activeTarget.Load().modelName, created, field, value))
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+	emitExt := func(field string, value any) {
+		if ctx.Err() != nil || value == nil {
+			return
+		}
+		streamMu.Lock()
+		defer streamMu.Unlock()
+		emitExtLocked(field, value)
+	}
+	emitActionStatus := func(action *gemini.ActionStatus) {
+		if !stream {
+			return
+		}
+		payload := buildActionStatusPayload(action)
+		if payload == nil {
+			return
+		}
+		raw, _ := json.Marshal(payload)
+		sig := string(raw)
+		streamMu.Lock()
+		defer streamMu.Unlock()
+		if sig == lastActionJSON {
+			return
+		}
+		lastActionJSON = sig
+		if headersSent {
+			emitExtLocked("x_gemini_action_status", payload)
+		} else {
+			pendingActions = append(pendingActions, payload)
+		}
+	}
 	// streamStarted closes as soon as the response headers are flushed, so the
 	// grace timer below does not keep a goroutine alive after streaming begins.
 	streamStarted := make(chan struct{})
@@ -272,6 +314,10 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 		markPhase(&headerMs)
 		_, _ = io.WriteString(w, ": ping\n\n")
 		emitLocked(map[string]any{"role": "assistant", "content": ""}, nil, nil)
+		for _, pa := range pendingActions {
+			emitExtLocked("x_gemini_action_status", pa)
+		}
+		pendingActions = nil
 		streamMu.Unlock()
 
 		pingerMu.Lock()
@@ -347,6 +393,12 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 	serverMediaRounds := 0
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		curAttempt = attempt
+		streamMu.Lock()
+		if !headersSent {
+			pendingActions = nil
+			lastActionJSON = ""
+		}
+		streamMu.Unlock()
 		var limitFinish string
 		// limitReached stops incremental emission once the client's budget or a
 		// stop sequence has fired. Continuing to watch the upstream answer after
@@ -367,6 +419,8 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 			servedID, servedLabel string
 			identityConflict      bool
 			mediaToolUsed         bool
+			failureReply          bool
+			emittedMediaURLs      = make(map[string]bool)
 			lastImages            []gemini.GeneratedImage
 			lastVideos            []gemini.GeneratedVideo
 			lastCID, lastRID      string
@@ -449,6 +503,9 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 					markPhase(&firstUpstreamFrameMs)
 				}
 				attemptStateMu.Lock()
+				if update.FailureReply {
+					failureReply = true
+				}
 				if update.MediaToolActive {
 					mediaToolUsed = true
 				}
@@ -468,7 +525,10 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 				if earlyMismatch {
 					return transport.ErrStopStreaming
 				}
-				if stream && cfg.LiveThoughts && ctx.Err() == nil && !identityConflict && !priorAttemptSentThought {
+				if update.Action != nil {
+					emitActionStatus(update.Action)
+				}
+				if stream && !structuredMedia && cfg.LiveThoughts && ctx.Err() == nil && !identityConflict && !priorAttemptSentThought {
 					if activity := strings.TrimSpace(toolbridge.StripToolGuard(update.Activity)); activity != "" && activity != lastActivity {
 						startStream(false)
 						prefix := ""
@@ -497,14 +557,20 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 					if !selected {
 						candidateID = frame.RCID
 						selected = true
-					}
-					if frame.RCID != candidateID {
-						continue
+					} else if frame.RCID != candidateID {
+						if len(frame.GeneratedVideos) > 0 && len(lastVideos) == 0 && text == "" && sentText == "" {
+							candidateID = frame.RCID
+						} else {
+							continue
+						}
 					}
 					attemptStateMu.Lock()
 					s.rewriteFrameMedia(ctx, account.ID, &frame)
 					if len(frame.GeneratedImages) > 0 || len(frame.GeneratedVideos) > 0 {
 						mediaToolUsed = true
+						if !structuredMedia {
+							frame.Text = appendMediaMarkdown(frame.Text, frame.GeneratedImages, frame.GeneratedVideos)
+						}
 						if len(frame.GeneratedImages) > 0 {
 							lastImages = frame.GeneratedImages
 						}
@@ -561,6 +627,9 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 						if len(clean) > len(sentText) && gemini.GeminiErrorReply(clean) == "" {
 							startStream(false)
 							visibleText := clean
+							if !done {
+								visibleText = gemini.TrimUnstableStreamTail(visibleText)
+							}
 							if !hasTools {
 								var limitHit string
 								visibleText, limitHit = prep.limits.visibleAfter(clean, len(sentText))
@@ -614,8 +683,9 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 							if hasTools && sentText == "" && (toolStreamer == nil || !toolStreamer.SentAny()) && toolbridge.IsToolProtocolRefusal(clean) {
 								return transport.NewUpstreamError(toolbridge.RefusalErrorText+" (hallucinated tool limit or refusal)", 502, "tool_call_error", nil, nil)
 							}
-							if !hasTools {
-								visibleText, limitHit := prep.limits.visibleAfter(clean, len(sentText))
+							if !hasTools && !mediaToolUsed {
+								stableClean := gemini.TrimUnstableStreamTail(clean)
+								visibleText, limitHit := prep.limits.visibleAfter(stableClean, len(sentText))
 								if limitHit != "" {
 									limitFinish = limitHit
 									limitReached = true
@@ -658,6 +728,10 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 		// report a revision for text the client was never sent.
 		rawText := text
 		evalText, evalSent := text, sentText
+		hasMedia := len(lastImages) > 0 || len(lastVideos) > 0
+		if evalText == "" && hasMedia && structuredMedia {
+			evalText = " "
+		}
 		if limitReached && !hasTools {
 			evalText = limitedText
 			if sentText != "" {
@@ -686,6 +760,9 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 			toolsRaw,
 			toolChoiceRaw,
 		)
+		if runCheck == nil && failureReply {
+			runCheck = transport.NewUpstreamError("upstream returned a failure reply (inner[31])", 502, "upstream_error_reply", nil, nil)
+		}
 
 		if runCheck != nil {
 			var ue *transport.UpstreamError
@@ -713,20 +790,21 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 					s.refreshQuotaAsync(account, c)
 				}
 			}
-			if len(opts.Metadata) > 0 {
+			if len(opts.Metadata) > 0 && !mediaToolUsed {
 				if cacheKey != "" && shouldEvictSessionCacheOnError(errCode, errStatus) {
 					s.deleteSessionCache(cacheKey)
 					cacheKey = ""
 				}
-				if bindKey != "" && (shouldEvictSessionCacheOnError(errCode, errStatus) || (errCode == "client_cancelled" && !selected)) {
+				silentCancel := errCode == "client_cancelled" && servedID == "" && text == "" && thoughts == ""
+				if bindKey != "" && (shouldEvictSessionCacheOnError(errCode, errStatus) || silentCancel) {
 					s.deleteSessionBinding(bindKey)
 				}
 			}
 
-			// Content or tool-call deltas already shown to the client commit the
-			// answer payload; a retry would duplicate or contradict it.
+			// Content, tool-call deltas, or started media tools already commit the
+			// upstream turn; retrying into a new conversation would duplicate it.
 			payloadCommitted := func() bool {
-				return sentText != "" || (toolStreamer != nil && toolStreamer.SentAny())
+				return sentText != "" || (toolStreamer != nil && toolStreamer.SentAny()) || mediaToolUsed
 			}
 			responseCommitted := func() bool {
 				streamMu.Lock()
@@ -1135,7 +1213,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 		}
 		// Web-search citations are appended to the answer so the client sees the
 		// sources the model actually used, in the order Google returned them.
-		if cfg.IncludeGrounding && len(grounding) > 0 && len(calls) == 0 && !prep.limits.enabled() {
+		if cfg.IncludeGrounding && !structuredMedia && len(grounding) > 0 && len(calls) == 0 && !prep.limits.enabled() {
 			if textStr, ok := content.(string); ok {
 				content = appendGroundingCitations(textStr, grounding)
 			}
@@ -1235,6 +1313,12 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 						sentText = contentStr
 					}
 				}
+				if mediaItems := buildMediaExtensionItems(lastImages, lastVideos, emittedMediaURLs); len(mediaItems) > 0 {
+					emitExt("x_gemini_media", mediaItems)
+				}
+				if cfg.IncludeGrounding && len(grounding) > 0 {
+					emitExt("x_gemini_citations", gemini.GroundingCitationsWithIDs(grounding))
+				}
 			}
 			if served != nil && (servedID != model.ModelID || labelMismatch) {
 				emit(map[string]any{"model_served": served}, nil, nil)
@@ -1276,6 +1360,14 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 			if served != nil && (servedID != model.ModelID || labelMismatch) {
 				payload["requested_model"] = mid
 				payload["model_served"] = served
+			}
+			if mediaItems := buildMediaExtensionItems(lastImages, lastVideos, emittedMediaURLs); len(mediaItems) > 0 {
+				payload["x_gemini_protocol_version"] = 3
+				payload["x_gemini_media"] = mediaItems
+			}
+			if cfg.IncludeGrounding && len(grounding) > 0 {
+				payload["x_gemini_protocol_version"] = 3
+				payload["x_gemini_citations"] = gemini.GroundingCitationsWithIDs(grounding)
 			}
 			setGSBHeaders(w, headersSent, account.ID, mid, curAttempt, lastUpstreamStatus, lastRetryReason)
 			outTokPre, _ := usage["completion_tokens"].(int)

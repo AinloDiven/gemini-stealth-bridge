@@ -7,6 +7,16 @@ import (
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/gemini"
 )
 
+func webGroundingSources(sources []gemini.GroundingSource) []gemini.GroundingSource {
+	var web []gemini.GroundingSource
+	for _, s := range sources {
+		if s.URL != "" {
+			web = append(web, s)
+		}
+	}
+	return web
+}
+
 // appendGroundingCitations renders the web-search citations that Gemini Web
 // attached to an answer and appends them to the text.
 //
@@ -14,13 +24,14 @@ import (
 // that render markdown show them as links, and clients that only read plain
 // text still get the source URLs.
 func appendGroundingCitations(text string, sources []gemini.GroundingSource) string {
-	if len(sources) == 0 {
+	web := webGroundingSources(sources)
+	if len(web) == 0 {
 		return text
 	}
 	var b strings.Builder
 	b.WriteString(strings.TrimRight(text, " \t\r\n"))
 	b.WriteString("\n\n---\nSources:\n")
-	for i, s := range sources {
+	for i, s := range web {
 		title := strings.TrimSpace(s.Title)
 		if title == "" {
 			title = s.URL

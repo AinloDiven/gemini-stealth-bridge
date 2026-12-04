@@ -437,7 +437,9 @@ func (ac *AccountClient) CookieHeader() string {
 // InvalidateAuth clears the cached SNlM0e token so the next call re-bootstraps.
 func (ac *AccountClient) InvalidateAuth() {
 	ac.mu.Lock()
-	ac.bootstrappedAt = time.Now().Add(-2 * xsrfTTL)
+	ac.at = ""
+	ac.fromDiskAT = false
+	ac.bootstrappedAt = time.Time{}
 	ac.mu.Unlock()
 }
 
@@ -868,6 +870,9 @@ func (ac *AccountClient) bootstrapOnClient(ctx context.Context, sc *transport.St
 			if strings.Contains(res.Body, "TOS_VIOLATION") || strings.Contains(res.Body, "PERMISSION_DENIED") {
 				return transport.NewUpstreamError("account banned or restricted upstream (TOS_VIOLATION / PERMISSION_DENIED)", 403, "account_banned", res.Headers, nil)
 			}
+			if ac.verifyTokensOnClient(ctx, sc) {
+				return nil
+			}
 			ac.mu.RLock()
 			curCookie := ac.cookieHeader
 			ac.mu.RUnlock()
@@ -939,6 +944,28 @@ func (ac *AccountClient) bootstrapOnClient(ctx context.Context, sc *transport.St
 	return nil
 }
 
+func (ac *AccountClient) verifyTokensOnClient(ctx context.Context, sc *transport.StealthClient) bool {
+	ac.mu.RLock()
+	hasTokens := ac.at != "" && ac.bl != "" && ac.fSid != ""
+	ac.mu.RUnlock()
+	if !hasTokens {
+		return false
+	}
+	res, err := ac.doBatchExec(ctx, sc, "otAQ7b", "[]")
+	if err != nil || res == nil || res.Status != 200 {
+		return false
+	}
+	p := findBatchPayload(ParseBatch(res.Body), "otAQ7b")
+	if p == nil || isStatus1016(p) {
+		return false
+	}
+	ac.mu.Lock()
+	ac.fromDiskAT = false
+	ac.bootstrappedAt = time.Now()
+	ac.mu.Unlock()
+	return true
+}
+
 func (ac *AccountClient) ensureBootstrapped(ctx context.Context, sc *transport.StealthClient) error {
 	ac.mu.RLock()
 	at := ac.at
@@ -953,8 +980,6 @@ func (ac *AccountClient) ensureBootstrapped(ctx context.Context, sc *transport.S
 	defer ac.bootMu.Unlock()
 	ac.mu.RLock()
 	at = ac.at
-	bl := ac.bl
-	fSid := ac.fSid
 	fromDisk = ac.fromDiskAT
 	bootAt = ac.bootstrappedAt
 	age = time.Since(bootAt)
@@ -962,18 +987,8 @@ func (ac *AccountClient) ensureBootstrapped(ctx context.Context, sc *transport.S
 	if at != "" && !fromDisk && !bootAt.IsZero() && age < xsrfTTL {
 		return nil
 	}
-	if fromDisk && at != "" && bl != "" && fSid != "" {
-		if res, err := ac.doBatchExec(ctx, sc, "otAQ7b", "[]"); err == nil && res != nil && res.Status == 200 {
-			entries := ParseBatch(res.Body)
-			p := findBatchPayload(entries, "otAQ7b")
-			if p != nil && !isStatus1016(p) {
-				ac.mu.Lock()
-				ac.fromDiskAT = false
-				ac.bootstrappedAt = time.Now()
-				ac.mu.Unlock()
-				return nil
-			}
-		}
+	if ac.verifyTokensOnClient(ctx, sc) {
+		return nil
 	}
 	return ac.bootstrapOnClient(ctx, sc)
 }
@@ -1006,26 +1021,14 @@ func (ac *AccountClient) PrewarmXSRF(ctx context.Context) error {
 	defer ac.bootMu.Unlock()
 	ac.mu.RLock()
 	at := ac.at
-	bl := ac.bl
-	fSid := ac.fSid
 	fromDisk := ac.fromDiskAT
 	bootAt := ac.bootstrappedAt
 	ac.mu.RUnlock()
 	if at != "" && !fromDisk && !bootAt.IsZero() && time.Since(bootAt) < xsrfPrewarmAge {
 		return nil
 	}
-	if fromDisk && at != "" && bl != "" && fSid != "" {
-		if res, err := ac.doBatchExec(ctx, sess.Client, "otAQ7b", "[]"); err == nil && res != nil && res.Status == 200 {
-			entries := ParseBatch(res.Body)
-			p := findBatchPayload(entries, "otAQ7b")
-			if p != nil && !isStatus1016(p) {
-				ac.mu.Lock()
-				ac.fromDiskAT = false
-				ac.bootstrappedAt = time.Now()
-				ac.mu.Unlock()
-				return nil
-			}
-		}
+	if ac.verifyTokensOnClient(ctx, sess.Client) {
+		return nil
 	}
 	return ac.bootstrapOnClient(ctx, sess.Client)
 }
@@ -1670,7 +1673,8 @@ func normalizeRFC3339(raw string) string {
 }
 
 func (ac *AccountClient) nextReqID() int64 {
-	return ac.reqCounter.Add(100000)
+	n := ac.reqCounter.Add(100000)
+	return 100000 + ((n - 100000) % 9900000)
 }
 
 func findBatchPayload(entries []BatchEntry, rpcID string) any {

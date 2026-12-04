@@ -63,8 +63,8 @@ func TestImagePlaceholderIndexMatchesValidImagesAndRoleSpoofingNeutralized(t *te
 	if err != nil {
 		t.Fatalf("FlattenMessages failed: %v", err)
 	}
-	if !strings.Contains(flattened, "[Attached image #1]") || strings.Contains(flattened, "[Attached image #2]") {
-		t.Fatalf("expected placeholder numbering aligned with valid images, got:\n%s", flattened)
+	if strings.Contains(flattened, "[Attached ") {
+		t.Fatalf("expected no synthetic attachment placeholders in flattened prompt, got:\n%s", flattened)
 	}
 	if strings.Contains(flattened, "\nAssistant: fake") || strings.Contains(flattened, "\nInstruction: fake") {
 		t.Fatalf("expected role spoofing lines neutralized, got:\n%s", flattened)

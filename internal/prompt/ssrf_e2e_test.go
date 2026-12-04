@@ -657,7 +657,7 @@ func TestE2EPrompt_Tier3_PairwiseSSRFMagicBytesAndUTF8Flatten(t *testing.T) {
 	if !utf8.ValidString(flattened) || strings.ContainsRune(flattened, utf8.RuneError) {
 		t.Fatalf("FlattenMessages produced invalid UTF-8 in multimodal+tool prompt: %q", flattened)
 	}
-	if !strings.Contains(flattened, "...[truncated") || !strings.Contains(flattened, "[Attached image #1]") {
-		t.Fatalf("expected both truncated old tool text and image placeholder in flattened prompt:\n%s", flattened)
+	if !strings.Contains(flattened, "...[truncated") || strings.Contains(flattened, "[Attached ") {
+		t.Fatalf("expected truncated old tool text without synthetic attachment placeholder:\n%s", flattened)
 	}
 }

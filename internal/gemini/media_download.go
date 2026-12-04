@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,7 +30,8 @@ func mediaURL(raw string, base *url.URL) (*url.URL, bool) {
 		return nil, false
 	}
 	host := strings.ToLower(u.Hostname())
-	if host != "gemini.google.com" && host != "contribution.usercontent.google.com" &&
+	if host != "gemini.google.com" &&
+		!strings.HasSuffix(host, ".usercontent.google.com") &&
 		host != "googleusercontent.com" && !strings.HasSuffix(host, ".googleusercontent.com") &&
 		host != "googlevideo.com" && !strings.HasSuffix(host, ".googlevideo.com") {
 		return nil, false
@@ -59,13 +61,18 @@ func (ac *AccountClient) DownloadMedia(ctx context.Context, rawURL, fallbackURL 
 				return nil, "", err
 			}
 		}
+		if au := ac.AuthUser(); au > 0 && !u.Query().Has("authuser") {
+			q := u.Query()
+			q.Set("authuser", strconv.Itoa(au))
+			u.RawQuery = q.Encode()
+		}
 		for hop := range 10 {
 			authenticated := strings.HasSuffix(strings.ToLower(u.Hostname()), ".google.com")
 			var startGen uint64
 			headers := map[string]string{"referer": Origin + "/"}
 			if authenticated {
 				ac.mu.RLock()
-				headers["cookie"] = ac.cookieHeader
+				headers["cookie"] = filterDownloadCookies(ac.cookieHeader)
 				startGen = ac.cookieGen.Load()
 				ac.mu.RUnlock()
 			}
@@ -118,4 +125,31 @@ func (ac *AccountClient) DownloadMedia(ctx context.Context, rawURL, fallbackURL 
 		lastErr = fmt.Errorf("media URL is required")
 	}
 	return nil, "", lastErr
+}
+
+// downloadCookieNames restricts cookies sent to Google's media download hosts
+// to the 18 .google.com session cookies they expect; host-only cookies like
+// OSID or __Host-* cause 403 rejections.
+var downloadCookieNames = map[string]bool{
+	"HSID": true, "SSID": true, "APISID": true, "SAPISID": true,
+	"__Secure-1PAPISID": true, "__Secure-3PAPISID": true,
+	"SID": true, "__Secure-1PSID": true, "__Secure-3PSID": true,
+	"GOOGLE_ABUSE_EXEMPTION": true, "NID": true,
+	"__Secure-1PSIDTS": true, "__Secure-1PSIDRTS": true,
+	"__Secure-3PSIDTS": true, "__Secure-3PSIDRTS": true,
+	"SIDCC": true, "__Secure-1PSIDCC": true, "__Secure-3PSIDCC": true,
+}
+
+func filterDownloadCookies(raw string) string {
+	var kept []string
+	for _, p := range strings.Split(raw, ";") {
+		p = strings.TrimSpace(p)
+		if i := strings.IndexByte(p, '='); i > 0 && downloadCookieNames[p[:i]] {
+			kept = append(kept, p)
+		}
+	}
+	if len(kept) == 0 {
+		return raw
+	}
+	return strings.Join(kept, "; ")
 }

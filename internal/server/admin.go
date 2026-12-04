@@ -238,6 +238,7 @@ func (s *Server) buildAdminConfigPayload() map[string]any {
 		"models": modelNames(s.allModels()),
 		"metrics": map[string]any{
 			"cacheEntries":   s.sessionCacheLen(),
+			"bindingEntries": s.sessionBindingLen(),
 			"cacheHits":      s.cacheHits.Load(),
 			"cacheMisses":    s.cacheMisses.Load(),
 			"activeSessions": len(s.Pool.Status()),

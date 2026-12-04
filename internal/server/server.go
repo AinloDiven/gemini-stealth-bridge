@@ -780,7 +780,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				sendChatError(w, false, err)
 				return
 			}
-			s.HandleChat(withSessionID(ctx, sid), w, body, scope)
+			mediaMode, err := parseMediaMode(r)
+			if err != nil {
+				sendChatError(w, false, err)
+				return
+			}
+			ctx = withMediaMode(withSessionID(ctx, sid), mediaMode)
+			s.HandleChat(ctx, w, body, scope)
 		}
 		return
 
@@ -791,7 +797,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				sendChatError(w, false, err)
 				return
 			}
-			s.HandleResponses(withSessionID(ctx, sid), w, body, scope)
+			mediaMode, err := parseMediaMode(r)
+			if err != nil {
+				sendChatError(w, false, err)
+				return
+			}
+			ctx = withMediaMode(withSessionID(ctx, sid), mediaMode)
+			s.HandleResponses(ctx, w, body, scope)
 		}
 		return
 
@@ -1031,6 +1043,13 @@ func (s *Server) BuildModelsPayload(models []gemini.ModelInfo) map[string]any {
 			suppParams = []string{"tools", "tool_choice", "max_tokens", "max_completion_tokens"}
 		}
 
+		modality := "text->text"
+		inputModalities := []string{"text"}
+		if caps.Vision {
+			modality = "text+image+audio+video+file->text"
+			inputModalities = []string{"text", "image", "audio", "video", "file"}
+		}
+
 		entry := map[string]any{
 			"id":                    x.ModelName,
 			"object":                "model",
@@ -1046,8 +1065,8 @@ func (s *Server) BuildModelsPayload(models []gemini.ModelInfo) map[string]any {
 			"reasoning":             isReasoning,
 			"supported_parameters":  suppParams,
 			"architecture": map[string]any{
-				"modality":          "text+image->text",
-				"input_modalities":  []string{"text", "image"},
+				"modality":          modality,
+				"input_modalities":  inputModalities,
 				"output_modalities": []string{"text"},
 			},
 			"top_provider": map[string]any{
@@ -1073,9 +1092,9 @@ func (s *Server) BuildModelsPayload(models []gemini.ModelInfo) map[string]any {
 			},
 			"capabilities": map[string]any{
 				"vision":                  caps.Vision,
-				"pdf":                     false,
-				"audioInput":              false,
-				"videoInput":              false,
+				"pdf":                     caps.Vision,
+				"audioInput":              caps.Vision,
+				"videoInput":              caps.Vision,
 				"imageOutput":             false,
 				"audioOutput":             false,
 				"search":                  caps.Search,

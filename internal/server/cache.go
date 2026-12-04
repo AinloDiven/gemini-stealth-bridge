@@ -251,6 +251,7 @@ func shouldEvictSessionCacheOnError(errCode string, errStatus int) bool {
 		"incomplete_upstream_response",
 		"upstream_error_reply",
 		"upstream_error",
+		"upstream_connect_timeout",
 		"upstream_stalled",
 		"upstream_timeout",
 		"tool_call_error":
@@ -385,7 +386,7 @@ func (s *Server) uploadCached(ctx context.Context, acctID string, c UpstreamClie
 		if cachedURL, okURL := s.getUploadCache(urlKey); okURL {
 			return cachedURL, nil
 		}
-		fetched, err := prompt.FetchRemoteImage(ctx, att.RemoteURL, 0)
+		fetched, err := prompt.FetchRemoteAttachment(ctx, att.RemoteURL, att.ContentType, att.Filename, 0)
 		if err != nil {
 			return gemini.UploadedFile{}, err
 		}

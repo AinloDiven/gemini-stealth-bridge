@@ -577,6 +577,12 @@ func (s *Server) runMediaGenerationOnAccount(
 				}
 			}
 			s.rewriteFrameMedia(ctx, account.ID, &f)
+			if len(f.GeneratedImages) == 0 && len(lastFrame.GeneratedImages) > 0 {
+				f.GeneratedImages = lastFrame.GeneratedImages
+			}
+			if len(f.GeneratedVideos) == 0 && len(lastFrame.GeneratedVideos) > 0 {
+				f.GeneratedVideos = lastFrame.GeneratedVideos
+			}
 			lastFrame = f
 		}
 		return nil
@@ -657,7 +663,7 @@ func (s *Server) runMediaGenerationOnAccount(
 	} else {
 		s.recordAuxStreamError(ctx, account, client, errors.New("upstream did not return generated "+mType))
 	}
-	return results, lastFrame.Text, nil
+	return results, appendMediaMarkdown(lastFrame.Text, lastFrame.GeneratedImages, lastFrame.GeneratedVideos), nil
 }
 
 // executeServerSideMediaCalls executes any BuiltinMediaToolName ("generate_media")
