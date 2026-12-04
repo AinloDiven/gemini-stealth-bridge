@@ -38,6 +38,7 @@ type StreamOptions struct {
 	Temporary       bool
 	Language        string
 	Metadata        []any // 10-element [cid, rid, rcid, null, null, null, null, null, null, contextToken]
+	Turn            int   // 0-based conversation turn index (inner[17]); applied only when Metadata is set
 	Files           []UploadedFile
 	DisableTools    bool
 	HasTools        bool
@@ -299,7 +300,11 @@ func (ac *AccountClient) BuildInnerRequest(prompt string, opts StreamOptions) (i
 	} else {
 		inner[11] = 0
 	}
-	inner[17] = [][]int{{0}}
+	turn := 0
+	if len(opts.Metadata) > 0 && opts.Turn > 0 {
+		turn = opts.Turn
+	}
+	inner[17] = [][]int{{turn}}
 	inner[18] = 0
 	inner[27] = 1 // return_request_routing_early
 	inner[30] = []int{4}

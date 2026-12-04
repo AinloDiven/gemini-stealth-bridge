@@ -109,7 +109,8 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 	attachmentParts := prep.attachmentParts
 	hasher := prep.hasher
 	cacheKey := prep.cacheKey
-	cacheUsed := cacheKey != ""
+	bindKey := prep.bindKey
+	cacheUsed := cacheKey != "" || len(opts.Metadata) > 0
 	cfg := s.cfgSnapshot()
 	cmplID := "chatcmpl-" + randomHex(8)
 	created := time.Now().Unix()
@@ -712,9 +713,14 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 					s.refreshQuotaAsync(account, c)
 				}
 			}
-			if cacheKey != "" && len(opts.Metadata) > 0 && shouldEvictSessionCacheOnError(errCode, errStatus) {
-				s.deleteSessionCache(cacheKey)
-				cacheKey = ""
+			if len(opts.Metadata) > 0 {
+				if cacheKey != "" && shouldEvictSessionCacheOnError(errCode, errStatus) {
+					s.deleteSessionCache(cacheKey)
+					cacheKey = ""
+				}
+				if bindKey != "" && (shouldEvictSessionCacheOnError(errCode, errStatus) || (errCode == "client_cancelled" && !selected)) {
+					s.deleteSessionBinding(bindKey)
+				}
 			}
 
 			// Content or tool-call deltas already shown to the client commit the
@@ -1201,7 +1207,15 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 		}
 
 		if !opts.Temporary {
-			s.saveSessionContinuation(account.ID, mid, messages, toolsRaw, toolChoiceRaw, content, oaCalls, lastCID, lastRID, candidateID, lastContextToken)
+			if bindKey != "" {
+				nextTurn := 1
+				if len(opts.Metadata) > 0 {
+					nextTurn = opts.Turn + 1
+				}
+				s.saveSessionBinding(bindKey, account.ID, mid, messages, toolsRaw, toolChoiceRaw, content, oaCalls, lastCID, lastRID, candidateID, lastContextToken, nextTurn)
+			} else {
+				s.saveSessionContinuation(account.ID, mid, messages, toolsRaw, toolChoiceRaw, content, oaCalls, lastCID, lastRID, candidateID, lastContextToken)
+			}
 		}
 
 		if stream {

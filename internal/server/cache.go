@@ -80,6 +80,7 @@ func (s *Server) loadSessionCacheFromDisk() {
 func (s *Server) FlushSessionCacheNow() {
 	s.cacheFlushWG.Wait()
 	s.flushSessionCacheLocked()
+	s.flushSessionBindingsLocked()
 }
 
 // flushSessionCacheLocked performs the write without waiting on the wait group, so
@@ -108,7 +109,11 @@ func (s *Server) flushSessionCacheLocked() {
 	}
 	s.mu.RUnlock()
 
-	b, err := json.Marshal(entries)
+	writeJSONAtomically(p, entries)
+}
+
+func writeJSONAtomically(p string, v any) {
+	b, err := json.Marshal(v)
 	if err != nil {
 		return
 	}
@@ -280,19 +285,7 @@ func (s *Server) putSessionCache(key string, meta []any) {
 	s.flushSessionCacheToDisk()
 }
 
-func (s *Server) saveSessionContinuation(
-	accountID string,
-	modelID string,
-	messages []map[string]any,
-	toolsRaw any,
-	toolChoiceRaw any,
-	content any,
-	oaCalls []toolbridge.OpenAIToolCall,
-	cid, rid, rcid, contextToken string,
-) {
-	if !s.cfgSnapshot().SessionCache || cid == "" || rid == "" || rcid == "" {
-		return
-	}
+func appendAssistantReply(messages []map[string]any, content any, oaCalls []toolbridge.OpenAIToolCall) []map[string]any {
 	var replyMsg map[string]any
 	if len(oaCalls) > 0 {
 		tcMaps := make([]any, 0, len(oaCalls))
@@ -319,7 +312,23 @@ func (s *Server) saveSessionContinuation(
 	}
 	nextHistory := make([]map[string]any, 0, len(messages)+1)
 	nextHistory = append(nextHistory, messages...)
-	nextHistory = append(nextHistory, replyMsg)
+	return append(nextHistory, replyMsg)
+}
+
+func (s *Server) saveSessionContinuation(
+	accountID string,
+	modelID string,
+	messages []map[string]any,
+	toolsRaw any,
+	toolChoiceRaw any,
+	content any,
+	oaCalls []toolbridge.OpenAIToolCall,
+	cid, rid, rcid, contextToken string,
+) {
+	if !s.cfgSnapshot().SessionCache || cid == "" || rid == "" || rcid == "" {
+		return
+	}
+	nextHistory := appendAssistantReply(messages, content, oaCalls)
 	nextKey := prompt.HashHistoryWithTools(accountID, modelID, nextHistory, toolsRaw, toolChoiceRaw)
 	s.putSessionCache(nextKey, gemini.BuildContinuationMetadata(cid, rid, rcid, contextToken))
 }

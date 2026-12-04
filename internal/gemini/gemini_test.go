@@ -2,6 +2,7 @@ package gemini
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/cookies"
@@ -2767,4 +2768,25 @@ func TestPrewarmXSRFRefreshesApproachingExpiryAndVerifiesDiskAT(t *testing.T) {
 	if resp == nil || resp.UpstreamTTFBMs < 0 {
 		t.Fatalf("expected non-negative UpstreamTTFBMs on StreamResponse, got %+v", resp)
 	}
+}
+
+func TestBuildInnerRequestTurnIndex(t *testing.T) {
+	ac := NewAccountClient("acct", "", "", nil, nil)
+	checkTurn := func(opts StreamOptions, want float64) {
+		t.Helper()
+		innerJSON, _, _ := ac.BuildInnerRequest("hi", opts)
+		var inner []any
+		if err := json.Unmarshal([]byte(innerJSON), &inner); err != nil {
+			t.Fatalf("unmarshal inner: %v", err)
+		}
+		got := inner[17].([]any)[0].([]any)[0].(float64)
+		if got != want {
+			t.Fatalf("inner[17] = %v, want [[%v]]", inner[17], want)
+		}
+	}
+
+	// Without continuation metadata, turn resets to 0 even if Turn > 0.
+	checkTurn(StreamOptions{Turn: 3}, 0)
+	// With continuation metadata, Turn propagates to inner[17].
+	checkTurn(StreamOptions{Metadata: BuildContinuationMetadata("c_1", "r_1", "rc_1", "ctx_1"), Turn: 2}, 2)
 }

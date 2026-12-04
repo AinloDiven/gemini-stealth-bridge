@@ -92,6 +92,8 @@ type AuthScope struct {
 	AccountID string
 	Group     string
 	Admin     bool
+	Token     string
+	Pool      bool
 }
 
 // canStreamVerified is the single commit predicate for model output in both
@@ -146,6 +148,7 @@ type Server struct {
 	sessionCache      map[string][]any
 	sessionCacheAt    map[string]time.Time
 	sessionOrder      []string
+	bindings          map[string]sessionBinding
 	uploadCache       map[string]cachedUpload
 	uploadOrder       []string
 	lastHotLoadAt     time.Time
@@ -155,6 +158,7 @@ type Server struct {
 	cacheMisses       atomic.Uint64
 	cacheFlushMu      sync.Mutex
 	cacheFlushPending atomic.Bool
+	bindFlushPending  atomic.Bool
 	cacheFlushWG      sync.WaitGroup
 	modelsRefreshing  atomic.Bool
 	clientFactory     func(a *AccountState) UpstreamClient
@@ -214,12 +218,14 @@ func New(cfg config.Config) *Server {
 		tokenToAcct:    make(map[string]string),
 		sessionCache:   make(map[string][]any),
 		sessionCacheAt: make(map[string]time.Time),
+		bindings:       make(map[string]sessionBinding),
 		uploadCache:    make(map[string]cachedUpload),
 		startedAt:      time.Now().UTC(),
 		clock:          time.Now,
 	}
 	s.cfgPtr.Store(&cloned)
 	s.loadSessionCacheFromDisk()
+	s.loadSessionBindingsFromDisk()
 	return s
 }
 
@@ -306,17 +312,17 @@ func matchesSecret(token, key string) bool {
 func (s *Server) resolveToken(token string, allowReload bool) AuthScope {
 	cfg := s.cfgSnapshot()
 	if matchesSecret(token, cfg.AdminKey) {
-		return AuthScope{OK: true, Admin: true}
+		return AuthScope{OK: true, Admin: true, Token: token}
 	}
 	if token != "" {
 		for key, id := range cfg.AccountTokens {
 			if matchesSecret(token, key) {
-				return AuthScope{OK: true, AccountID: id}
+				return AuthScope{OK: true, AccountID: id, Token: token}
 			}
 		}
 		for key, group := range cfg.GroupTokens {
 			if matchesSecret(token, key) {
-				return AuthScope{OK: true, Group: group}
+				return AuthScope{OK: true, Group: group, Token: token}
 			}
 		}
 	}
@@ -325,9 +331,9 @@ func (s *Server) resolveToken(token string, allowReload bool) AuthScope {
 	isPoolKey := matchesSecret(token, cfg.APIKey) || public && (token == "" || token == poolToken(cfg.HomeDir))
 	s.mu.RLock()
 	if isPoolKey {
-		scope := AuthScope{OK: true, Admin: true}
+		scope := AuthScope{OK: true, Admin: true, Token: token, Pool: true}
 		if len(s.accounts) == 1 {
-			scope = AuthScope{OK: true, AccountID: s.accounts[0].ID}
+			scope = AuthScope{OK: true, AccountID: s.accounts[0].ID, Token: token, Pool: true}
 		}
 		s.mu.RUnlock()
 		return scope
@@ -335,7 +341,7 @@ func (s *Server) resolveToken(token string, allowReload bool) AuthScope {
 	if aliases && token != "" {
 		if id, ok := s.tokenToAcct[token]; ok {
 			s.mu.RUnlock()
-			return AuthScope{OK: true, AccountID: id}
+			return AuthScope{OK: true, AccountID: id, Token: token}
 		}
 	}
 	s.mu.RUnlock()
@@ -607,6 +613,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"profile":       cfg.ImpersonateProfile,
 			"sessions":      s.Pool.Status(),
 			"cache_entries": s.sessionCacheLen(),
+			"bindings":      s.sessionBindingLen(),
 			"cache_hits":    s.cacheHits.Load(),
 			"cache_misses":  s.cacheMisses.Load(),
 		}, nil)
@@ -768,13 +775,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case r.Method == http.MethodPost && (p == "/v1/chat/completions" || p == "/chat/completions"):
 		if scope, body, ok := s.requireAuthAndJSONBody(w, r); ok {
-			s.HandleChat(ctx, w, body, scope)
+			sid, err := parseSessionHeader(r)
+			if err != nil {
+				sendChatError(w, false, err)
+				return
+			}
+			s.HandleChat(withSessionID(ctx, sid), w, body, scope)
 		}
 		return
 
 	case r.Method == http.MethodPost && (p == "/v1/responses" || p == "/responses"):
 		if scope, body, ok := s.requireAuthAndJSONBody(w, r); ok {
-			s.HandleResponses(ctx, w, body, scope)
+			sid, err := parseSessionHeader(r)
+			if err != nil {
+				sendChatError(w, false, err)
+				return
+			}
+			s.HandleResponses(withSessionID(ctx, sid), w, body, scope)
 		}
 		return
 

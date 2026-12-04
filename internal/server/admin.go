@@ -1048,6 +1048,7 @@ func (s *Server) handleAdminDeleteAccount(w http.ResponseWriter, acctID string) 
 	if s.Pool != nil {
 		s.Pool.Remove(acctID)
 	}
+	s.purgeAccountSessionBindings(acctID)
 	if s.Rotator != nil {
 		s.Rotator.Forget(acctID)
 	}

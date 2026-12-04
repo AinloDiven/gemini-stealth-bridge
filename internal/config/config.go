@@ -37,6 +37,8 @@ type Config struct {
 	RejectDowngrade         bool
 	LiveThoughts            bool
 	SessionCache            bool
+	SessionBindingTTL       time.Duration
+	SessionBindingMax       int
 	KeepToolPreamble        bool
 	LiveToolCalls           bool
 	MaxPromptChars          int
@@ -320,6 +322,8 @@ func FromEnv() *Config {
 		RejectLabelMismatch:     lookupBool("BRIDGE_REJECT_LABEL_MISMATCH", false),
 		LiveThoughts:            lookupBool("BRIDGE_LIVE_THOUGHTS", true),
 		SessionCache:            lookupBool("BRIDGE_SESSION_CACHE", true),
+		SessionBindingTTL:       time.Duration(lookupPositiveInt("BRIDGE_SESSION_BINDING_TTL_MS", 86400000, 1000)) * time.Millisecond,
+		SessionBindingMax:       lookupPositiveInt("BRIDGE_SESSION_BINDING_MAX", 1024, 1),
 		KeepToolPreamble:        lookupBool("BRIDGE_TOOL_PREAMBLE", false),
 		LiveToolCalls:           lookupBool("BRIDGE_LIVE_TOOL_CALLS", false),
 		MaxPromptChars:          lookupPositiveInt("BRIDGE_MAX_PROMPT_CHARS", 850000, 1024),

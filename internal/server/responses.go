@@ -567,7 +567,8 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 	attachmentParts := prep.attachmentParts
 	hasher := prep.hasher
 	cacheKey := prep.cacheKey
-	cacheUsed := cacheKey != ""
+	bindKey := prep.bindKey
+	cacheUsed := cacheKey != "" || len(opts.Metadata) > 0
 	cfg := s.cfgSnapshot()
 	respID := "resp_" + randomHex(8)
 	rsID := "rs_" + randomHex(6)
@@ -1165,9 +1166,14 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 					s.refreshQuotaAsync(account, c)
 				}
 			}
-			if cacheKey != "" && len(opts.Metadata) > 0 && shouldEvictSessionCacheOnError(errCode, errStatus) {
-				s.deleteSessionCache(cacheKey)
-				cacheKey = ""
+			if len(opts.Metadata) > 0 {
+				if cacheKey != "" && shouldEvictSessionCacheOnError(errCode, errStatus) {
+					s.deleteSessionCache(cacheKey)
+					cacheKey = ""
+				}
+				if bindKey != "" && (shouldEvictSessionCacheOnError(errCode, errStatus) || (errCode == "client_cancelled" && !selected)) {
+					s.deleteSessionBinding(bindKey)
+				}
 			}
 
 			payloadCommitted := func() bool {
@@ -1581,7 +1587,15 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 			if len(oaCalls) > 0 && contentStr == "" {
 				cachedContent = nil
 			}
-			s.saveSessionContinuation(account.ID, mid, messages, toolsRaw, toolChoiceRaw, cachedContent, oaCalls, lastCID, lastRID, candidateID, lastContextToken)
+			if bindKey != "" {
+				nextTurn := 1
+				if len(opts.Metadata) > 0 {
+					nextTurn = opts.Turn + 1
+				}
+				s.saveSessionBinding(bindKey, account.ID, mid, messages, toolsRaw, toolChoiceRaw, cachedContent, oaCalls, lastCID, lastRID, candidateID, lastContextToken, nextTurn)
+			} else {
+				s.saveSessionContinuation(account.ID, mid, messages, toolsRaw, toolChoiceRaw, cachedContent, oaCalls, lastCID, lastRID, candidateID, lastContextToken)
+			}
 		}
 
 		stopGrace()

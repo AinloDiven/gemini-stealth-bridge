@@ -1729,6 +1729,8 @@ type preparedGeneration struct {
 	// empty when no cached metadata was selected; callers invalidate this key when
 	// the upstream rejects the continuation before falling back to a full prompt.
 	cacheKey string
+	// bindKey is the scoped key for an explicit X-GSB-Session header.
+	bindKey string
 	// cacheSplit is the message index at which the cached continuation was
 	// selected. It is zero when no continuation was used.
 	cacheSplit int
@@ -1762,8 +1764,15 @@ func (s *Server) prepareGeneration(
 	}
 
 	cfg := s.cfgSnapshot()
+	tempReq, _ := body["temporary"].(bool)
+	var bindKey string
+	var binding *sessionBinding
+	if sid := sessionIDFromContext(ctx); sid != "" && !tempReq && !cfg.Temporary {
+		bindKey = sessionBindingKey(scope, sid)
+		binding = s.getSessionBinding(bindKey)
+	}
 	var hasher *prompt.HistoryHasher
-	if cfg.SessionCache && len(messages) >= 3 {
+	if cfg.SessionCache && bindKey == "" && len(messages) >= 3 {
 		hasher = prompt.NewHistoryHasher(messages, toolsRaw, toolChoiceRaw)
 	}
 
@@ -1812,7 +1821,18 @@ func (s *Server) prepareGeneration(
 				}
 			}
 		}
-		cand := s.resolveChatAccount(poolSlice, scope, requested, hasher)
+		var cand *AccountState
+		if tryIdx == 0 && binding != nil && scope.AccountID == "" {
+			for _, a := range poolSlice {
+				if a != nil && a.ID == binding.AccountID {
+					cand = a
+					break
+				}
+			}
+		}
+		if cand == nil {
+			cand = s.resolveChatAccount(poolSlice, scope, requested, hasher)
+		}
 		if cand == nil {
 			break
 		}
@@ -1935,7 +1955,6 @@ func (s *Server) prepareGeneration(
 		buffered = hasTools
 	}
 
-	tempReq, _ := body["temporary"].(bool)
 	effortVal := extractEffortFromBody(body)
 	if (effortVal == nil || effortVal == "") && inlineThink != "" {
 		effortVal = inlineThink
@@ -1943,6 +1962,10 @@ func (s *Server) prepareGeneration(
 	if !hasTools && (effortVal == nil || effortVal == "") && isLightweightTitleRequest(messages) {
 		effortVal = "low"
 		tempReq = true
+	}
+	if tempReq || cfg.Temporary {
+		bindKey = ""
+		binding = nil
 	}
 	thinkLvl := gemini.ThinkingLevelForModel(effortVal, *model, strconv.Itoa(cfg.DefaultThinking))
 	effortStr := "low"
@@ -1967,7 +1990,28 @@ func (s *Server) prepareGeneration(
 	curPrompt := fullPrompt
 	cacheKey := ""
 	cacheSplit := 0
-	if cfg.SessionCache && !opts.Temporary && hasher != nil {
+	if bindKey != "" && binding != nil && binding.AccountID == account.ID && len(binding.Meta) > 0 {
+		switch {
+		case binding.NextLen <= 0 || len(messages) <= binding.NextLen:
+			// Single-turn or trimmed-history request over an explicitly bound session.
+			opts.Metadata = binding.Meta
+			opts.Turn = binding.Turn
+		case prompt.HashHistoryWithTools(account.ID, binding.Model, messages[:binding.NextLen], toolsRaw, toolChoiceRaw) == binding.HistoryHash:
+			opts.Metadata = binding.Meta
+			opts.Turn = binding.Turn
+			cacheSplit = binding.NextLen
+			deltaPrompt, _, dErr := prompt.FlattenMessages(messages, toolsRaw, toolChoiceRaw, prompt.FlattenOptions{
+				StartIndex:      binding.NextLen,
+				MaxPromptChars:  cfg.MaxPromptChars,
+				MaxOldToolChars: cfg.MaxOldToolChars,
+				AllowOverflow:   false,
+			})
+			if dErr == nil {
+				curPrompt = deltaPrompt
+				attachmentParts = prompt.ExtractImageParts(messages[binding.NextLen:])
+			}
+		}
+	} else if cfg.SessionCache && !opts.Temporary && hasher != nil {
 		selectedKey, cachedMeta, split := s.consumeSessionCacheForGeneration(account.ID, mid, hasher)
 		if len(cachedMeta) > 0 {
 			opts.Metadata = cachedMeta
@@ -2013,6 +2057,7 @@ func (s *Server) prepareGeneration(
 		attachmentParts:     attachmentParts,
 		hasher:              hasher,
 		cacheKey:            cacheKey,
+		bindKey:             bindKey,
 		cacheSplit:          cacheSplit,
 		limits:              parseAnswerLimits(body),
 	}, nil
