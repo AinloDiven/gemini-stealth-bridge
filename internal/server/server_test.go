@@ -169,6 +169,7 @@ func parseSSEEvents(output string) []map[string]any {
 }
 
 func TestStrictStreamingRejectsModelSubstitution(t *testing.T) {
+	t.Setenv("BRIDGE_STREAM_BUFFER", "verified")
 	srv, acct := newTestHarness(false, false)
 	client := clientFromFrames([]gemini.Frame{
 		makeFrame("```json\n{\"tool_calls\":[{\"name\":\"read\"}]}\n```", "", false, ""),
@@ -196,6 +197,7 @@ func TestStrictStreamingRejectsModelSubstitution(t *testing.T) {
 }
 
 func TestStrictStreamingFailsClosedWhenIdentityAbsent(t *testing.T) {
+	t.Setenv("BRIDGE_STREAM_BUFFER", "verified")
 	srv, acct := newTestHarness(false, false)
 	client := clientFromFrames([]gemini.Frame{
 		makeFrame("answer", "", true, ""),
@@ -2399,6 +2401,7 @@ func TestRetrySelectiveBootstrapAndFreshSocket(t *testing.T) {
 }
 
 func TestStrictIdentityUnknownDoesNotEmitReasoning(t *testing.T) {
+	t.Setenv("BRIDGE_STREAM_BUFFER", "verified")
 	srv, acct := newTestHarness(false, false)
 	client := clientFromFrames([]gemini.Frame{
 		makeFrame("answer", "secret reasoning", true, ""),

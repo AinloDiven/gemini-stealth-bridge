@@ -98,6 +98,13 @@ func buildActionStatusPayload(action *gemini.ActionStatus) map[string]any {
 	if toolProgress == "" {
 		toolProgress = stripToolLogoPlaceholder(action.BranchTitle)
 	}
+	template := strings.TrimSpace(action.StatusTemplate)
+	if strings.Contains(template, "{tool_name_placeholder}") {
+		template = strings.TrimSpace(strings.ReplaceAll(template, "{tool_name_placeholder}", strings.TrimSpace(action.ToolTitle)))
+	}
+	if !strings.Contains(template, "{tool_logo_placeholder}") {
+		template = ""
+	}
 	mediaKind := ""
 	switch action.ToolID {
 	case "web_search":
@@ -128,17 +135,13 @@ func buildActionStatusPayload(action *gemini.ActionStatus) map[string]any {
 			progress = toolProgress
 		}
 	default:
+		if action.ToolID != "" && template != "" {
+			sourceType = "tool_progress"
+		}
 		if progress == "" {
 			sourceType = "tool_progress"
 			progress = toolProgress
 		}
-	}
-	template := strings.TrimSpace(action.StatusTemplate)
-	if strings.Contains(template, "{tool_name_placeholder}") {
-		template = strings.TrimSpace(strings.ReplaceAll(template, "{tool_name_placeholder}", strings.TrimSpace(action.ToolTitle)))
-	}
-	if !strings.Contains(template, "{tool_logo_placeholder}") {
-		template = ""
 	}
 	if progress == "" && template == "" && phase != "generating_media" {
 		return nil

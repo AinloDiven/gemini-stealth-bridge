@@ -272,7 +272,7 @@ func FromEnv() *Config {
 	ua, chUA, platform := browserHeadersForOS(targetOS, impersonate)
 
 	tokenEstimator := lookupEnum("BRIDGE_TOKEN_ESTIMATOR", "script", []string{"script", "bytes4"})
-	streamBuffer := lookupEnum("BRIDGE_STREAM_BUFFER", "verified", []string{"verified", "eager"})
+	streamBuffer := lookupEnum("BRIDGE_STREAM_BUFFER", "eager", []string{"verified", "eager"})
 	quotaPreflight := lookupEnum("BRIDGE_QUOTA_PREFLIGHT", "strict", []string{"strict", "advisory", "off"})
 	tlsExtOrder := lookupEnum("BRIDGE_TLS_EXT_ORDER", "fixed", []string{"fixed", "random"})
 	protocolMode := lookupEnum("BRIDGE_PROTOCOL_MODE", "bridge", []string{"bridge", "web"})

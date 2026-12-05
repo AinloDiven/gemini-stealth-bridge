@@ -323,3 +323,43 @@ func TestInvalidMediaModeHeaderReturns400AndRemoteMultimodalFetch(t *testing.T) 
 		t.Fatalf("expected remote PDF attachment to succeed, got att=%+v err=%v", att, err)
 	}
 }
+
+func TestBuildActionStatusPayloadToolTemplateAndAudioMIME(t *testing.T) {
+	toolPayload := buildActionStatusPayload(&gemini.ActionStatus{
+		ToolID:         "skills",
+		ToolTitle:      "Skills",
+		ThinkingTitle:  "Recalling user preferences",
+		StatusTemplate: "{tool_logo_placeholder} Using Skills",
+	})
+	if toolPayload == nil {
+		t.Fatalf("expected non-nil payload for skills tool frame")
+	}
+	if got := toolPayload["source_type"]; got != "tool_progress" {
+		t.Fatalf("expected source_type=tool_progress for tool frame with status_template, got %v", got)
+	}
+	if got := toolPayload["provider"]; got != "skills" {
+		t.Fatalf("expected provider=skills, got %v", got)
+	}
+	if got := toolPayload["status_template"]; got != "{tool_logo_placeholder} Using Skills" {
+		t.Fatalf("expected status_template preserved, got %v", got)
+	}
+	if got := toolPayload["progress_detail"]; got != "Recalling user preferences" {
+		t.Fatalf("expected progress_detail preserved, got %v", got)
+	}
+
+	thinkingPayload := buildActionStatusPayload(&gemini.ActionStatus{
+		ThinkingTitle: "Analyzing the question",
+	})
+	if thinkingPayload == nil || thinkingPayload["source_type"] != "thinking_progress" {
+		t.Fatalf("expected thinking_progress for pure thinking frame, got %+v", thinkingPayload)
+	}
+
+	for _, ct := range []string{"audio/mpeg", "audio/mp4", "audio/wav", "audio/ogg"} {
+		if got := safeMediaContentType([]byte("dummy"), ct); got != ct {
+			t.Fatalf("expected safeMediaContentType(%q) == %q, got %q", ct, ct, got)
+		}
+	}
+	if got := safeMediaContentType([]byte("<html></html>"), "text/html"); got != "application/octet-stream" {
+		t.Fatalf("expected text/html downgraded to application/octet-stream, got %q", got)
+	}
+}

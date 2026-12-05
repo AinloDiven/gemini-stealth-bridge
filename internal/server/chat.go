@@ -526,6 +526,9 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 					return transport.ErrStopStreaming
 				}
 				if update.Action != nil {
+					if !buffered && ctx.Err() == nil {
+						startStream(false)
+					}
 					emitActionStatus(update.Action)
 				}
 				if stream && !structuredMedia && cfg.LiveThoughts && ctx.Err() == nil && !identityConflict && !priorAttemptSentThought {
@@ -624,7 +627,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 						if done && sentText == "" && gemini.GeminiErrorReply(clean) != "" {
 							return nil
 						}
-						if len(clean) > len(sentText) && gemini.GeminiErrorReply(clean) == "" {
+						if !mediaToolUsed && len(clean) > len(sentText) && gemini.GeminiErrorReply(clean) == "" {
 							startStream(false)
 							visibleText := clean
 							if !done {
@@ -632,7 +635,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 							}
 							if !hasTools {
 								var limitHit string
-								visibleText, limitHit = prep.limits.visibleAfter(clean, len(sentText))
+								visibleText, limitHit = prep.limits.visibleAfter(visibleText, len(sentText))
 								if limitHit != "" {
 									limitFinish = limitHit
 									limitReached = true

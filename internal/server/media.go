@@ -290,7 +290,9 @@ func safeMediaContentType(data []byte, declared string) string {
 		return binary
 	}
 	switch ct {
-	case "image/jpeg", "image/png", "image/gif", "image/webp", "image/avif", "video/mp4", "video/webm":
+	case "image/jpeg", "image/png", "image/gif", "image/webp", "image/avif",
+		"video/mp4", "video/webm",
+		"audio/mpeg", "audio/mp4", "audio/wav", "audio/ogg":
 		return ct
 	default:
 		return binary

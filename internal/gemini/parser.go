@@ -1035,19 +1035,34 @@ func parseCandidateSlice(c []any, answeredID, answeredLabel string) (Frame, bool
 	}, true
 }
 
+// jspbIndex reads a slot from a JSPB frame, preferring the dense position even
+// when that slot is the last element and itself a sparse map (as in
+// status-only frames `[null, ids, {"7": ...}]`).
+func jspbIndex(parent any, index int) any {
+	arr, ok := parent.([]any)
+	if !ok || len(arr) == 0 {
+		return nil
+	}
+	if index >= 0 && index < len(arr) {
+		return arr[index]
+	}
+	if lastMap, ok := arr[len(arr)-1].(map[string]any); ok {
+		return lastMap[strconv.Itoa(index+1)]
+	}
+	return nil
+}
+
+func actionArray(frame []any, slot, field int) []any {
+	arr, _ := jspbSubField(jspbIndex(frame, slot), field).([]any)
+	return arr
+}
+
 func parseActionStatus(pj []any) *ActionStatus {
-	var primary, mirror []any
-	if arr, ok := jspbField(pj, 6).([]any); ok {
-		primary = arr
-	}
+	primary := actionArray(pj, 2, 6)
 	if len(primary) == 0 {
-		if slot2, ok := jspbField(pj, 2).(map[string]any); ok {
-			primary, _ = slot2["7"].([]any)
-		}
+		primary, _ = jspbField(pj, 6).([]any)
 	}
-	if slot11 := jspbField(pj, 11); slot11 != nil {
-		mirror, _ = jspbSubField(slot11, 0).([]any)
-	}
+	mirror := actionArray(pj, 11, 0)
 	if len(primary) == 0 && len(mirror) == 0 {
 		return nil
 	}

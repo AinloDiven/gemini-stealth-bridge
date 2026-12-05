@@ -2821,6 +2821,13 @@ func TestPhase2ParserGroundingDownloadAndReqID(t *testing.T) {
 	if res.Action == nil || res.Action.ToolID != "image_generation" || !strings.Contains(res.Action.StatusTemplate, "Imagen") {
 		t.Fatalf("unexpected ActionStatus: %+v", res.Action)
 	}
+	// Status-only frame `[null, ids, {"7": [..., ["Thinking title"]]}]` must parse ThinkingTitle.
+	statusOnlyInner := `[null,["c_1","r_1"],{"7":[null,null,null,null,null,["Analyzing question"]]}]`
+	escStatus, _ := marshalJSONString(statusOnlyInner)
+	resStatus, err := ParseFrameLine(`[["wrb.fr",null,` + escStatus + `]]`)
+	if err != nil || resStatus == nil || resStatus.Action == nil || resStatus.Action.ThinkingTitle != "Analyzing question" {
+		t.Fatalf("expected status-only sparse frame ThinkingTitle, got res=%+v err=%v", resStatus, err)
+	}
 
 	// 4. TrimUnstableStreamTail holds incomplete placeholder URLs, auto-links, and partial cite markers without touching complete [cite: 1].
 	if got := TrimUnstableStreamTail("Hello [cite: 1] https://googleusercontent.com/image_"); got != "Hello [cite: 1] " {
