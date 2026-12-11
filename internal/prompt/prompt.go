@@ -48,6 +48,84 @@ func isContextNote(s string) bool {
 	return strings.HasPrefix(s, "[Context note:") || strings.HasPrefix(s, "Instruction: [")
 }
 
+func fenceOpener(line string) (byte, int) {
+	trimmed := strings.TrimRight(line, "\r\n")
+	spaces := 0
+	for spaces < len(trimmed) && spaces < 3 && trimmed[spaces] == ' ' {
+		spaces++
+	}
+	rest := trimmed[spaces:]
+	if len(rest) < 3 || (rest[0] != '`' && rest[0] != '~') {
+		return 0, 0
+	}
+	ch := rest[0]
+	n := 0
+	for n < len(rest) && rest[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0
+	}
+	// CommonMark: backtick info strings cannot contain backticks.
+	if ch == '`' && strings.IndexByte(rest[n:], '`') >= 0 {
+		return 0, 0
+	}
+	return ch, n
+}
+
+func isFenceCloser(line string, ch byte, minLen int) bool {
+	trimmed := strings.TrimRight(line, " \t\r\n")
+	spaces := 0
+	for spaces < len(trimmed) && spaces < 3 && trimmed[spaces] == ' ' {
+		spaces++
+	}
+	rest := trimmed[spaces:]
+	if len(rest) < minLen {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] != ch {
+			return false
+		}
+	}
+	return true
+}
+
+// sanitizeUserRoleLines neutralizes role-spoofing prefixes outside closed fenced
+// code blocks so forwarded Markdown code snippets remain intact while unclosed
+// fences cannot bypass injection defenses.
+func sanitizeUserRoleLines(text string) string {
+	if text == "" || !spoofedRoleLineRe.MatchString(text) {
+		return text
+	}
+	if !strings.Contains(text, "```") && !strings.Contains(text, "~~~") {
+		return spoofedRoleLineRe.ReplaceAllString(text, "$1 :")
+	}
+	lines := strings.SplitAfter(text, "\n")
+	var b strings.Builder
+	b.Grow(len(text) + 16)
+	for i := 0; i < len(lines); i++ {
+		if ch, n := fenceOpener(lines[i]); ch != 0 {
+			closeIdx := -1
+			for j := i + 1; j < len(lines); j++ {
+				if isFenceCloser(lines[j], ch, n) {
+					closeIdx = j
+					break
+				}
+			}
+			if closeIdx > i {
+				for k := i; k <= closeIdx; k++ {
+					b.WriteString(lines[k])
+				}
+				i = closeIdx
+				continue
+			}
+		}
+		b.WriteString(spoofedRoleLineRe.ReplaceAllString(lines[i], "$1 :"))
+	}
+	return b.String()
+}
+
 // DetectImageMIME uses raster magic bytes when present and otherwise returns the fallback type and extension.
 func DetectImageMIME(data []byte, fallback string) (mimeType string, ext string) {
 	if mimeType, ext := rasterImageMIME(data); mimeType != "" {
@@ -627,7 +705,7 @@ func FlattenMessagesWithStats(
 			if name == "" {
 				name = "tool"
 			}
-			text := spoofedRoleLineRe.ReplaceAllString(contentToText(m["content"], &imageCounter), "$1 :")
+			text := sanitizeUserRoleLines(contentToText(m["content"], &imageCounter))
 			idSuffix := ""
 			if tcID != "" {
 				idSuffix = fmt.Sprintf(" (%s)", tcID)
@@ -643,7 +721,7 @@ func FlattenMessagesWithStats(
 
 		text := contentToText(m["content"], &imageCounter)
 		if role != "assistant" && role != "system" && role != "developer" {
-			text = spoofedRoleLineRe.ReplaceAllString(text, "$1 :")
+			text = sanitizeUserRoleLines(text)
 		}
 		reasoning := extractReasoning(m)
 
