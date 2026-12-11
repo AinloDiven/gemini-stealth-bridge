@@ -82,6 +82,8 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 	toolChoiceRaw := body["tool_choice"]
 
 	reqStartedAt := time.Now()
+	ctx, releaseBindingTurn := s.beginSessionBindingTurn(ctx, scope, body)
+	defer releaseBindingTurn()
 	prep, prepErr := s.prepareGeneration(ctx, body, scope, messages, toolsRaw, toolChoiceRaw)
 	prepareMs := time.Since(reqStartedAt).Milliseconds()
 	if prepErr != nil {
@@ -110,6 +112,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 	hasher := prep.hasher
 	cacheKey := prep.cacheKey
 	bindKey := prep.bindKey
+	keepBoundThread := bindKey != "" && len(opts.Metadata) > 0 && prep.cacheSplit == 0
 	structuredMedia := isStructuredMediaMode(ctx)
 	cacheUsed := cacheKey != "" || len(opts.Metadata) > 0
 	cfg := s.cfgSnapshot()
@@ -798,9 +801,8 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 					s.deleteSessionCache(cacheKey)
 					cacheKey = ""
 				}
-				silentCancel := errCode == "client_cancelled" && servedID == "" && text == "" && thoughts == ""
-				if bindKey != "" && (shouldEvictSessionCacheOnError(errCode, errStatus) || silentCancel) {
-					s.deleteSessionBinding(bindKey)
+				if bindKey != "" && s.handleSessionBindingError(bindKey, errCode, errStatus) {
+					keepBoundThread = false
 				}
 			}
 
@@ -930,8 +932,10 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 						}
 						if len(opts.Metadata) > 0 {
 							// The continuation itself stalled; retry once as a fresh
-							// conversation even on a single or pinned account.
-							opts.Metadata = nil
+							// conversation unless this is a single-turn bound session.
+							if !keepBoundThread {
+								opts.Metadata = nil
+							}
 							opts.Files = nil
 							curPrompt = fullPrompt
 							attachmentParts = fullAttachmentParts
@@ -956,7 +960,9 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 					}
 					freshSocketNext = errCode == "upstream_degraded"
 					rebootstrapNext = freshSocketNext
-					opts.Metadata = nil
+					if !keepBoundThread {
+						opts.Metadata = nil
+					}
 					opts.Files = nil
 					curPrompt = fullPrompt
 					attachmentParts = fullAttachmentParts
@@ -1014,7 +1020,9 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 						freshSocketNext = true
 						rebootstrapNext = true
 					}
-					opts.Metadata = nil
+					if !keepBoundThread {
+						opts.Metadata = nil
+					}
 					opts.Files = nil
 					curPrompt = fullPrompt
 					if errCode == "tool_call_error" {
@@ -1029,7 +1037,9 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 						errorReplyRetried = true
 						freshSocketNext = true
 						rebootstrapNext = true
-						opts.Metadata = nil
+						if !keepBoundThread {
+							opts.Metadata = nil
+						}
 						opts.Files = nil
 						select {
 						case <-time.After(100 * time.Millisecond):
@@ -1057,7 +1067,9 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 				if errCode == "empty_upstream_response" {
 					lastRetryReason = errCode
 					wasCachedContinuation := len(opts.Metadata) > 0
-					opts.Metadata = nil
+					if !keepBoundThread {
+						opts.Metadata = nil
+					}
 					opts.Files = nil
 					switched := false
 					if !wasCachedContinuation && scope.AccountID == "" {

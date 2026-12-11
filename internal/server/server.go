@@ -149,6 +149,7 @@ type Server struct {
 	sessionCacheAt    map[string]time.Time
 	sessionOrder      []string
 	bindings          map[string]sessionBinding
+	activeBindings    map[string]*activeSessionTurn
 	uploadCache       map[string]cachedUpload
 	uploadOrder       []string
 	lastHotLoadAt     time.Time
@@ -219,6 +220,7 @@ func New(cfg config.Config) *Server {
 		sessionCache:   make(map[string][]any),
 		sessionCacheAt: make(map[string]time.Time),
 		bindings:       make(map[string]sessionBinding),
+		activeBindings: make(map[string]*activeSessionTurn),
 		uploadCache:    make(map[string]cachedUpload),
 		startedAt:      time.Now().UTC(),
 		clock:          time.Now,

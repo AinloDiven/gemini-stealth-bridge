@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -295,21 +296,36 @@ func TestSessionBindingAccountAffinityFallbackAndPurge(t *testing.T) {
 	}
 }
 
-func TestSessionBindingEvictedOnSilentCancel(t *testing.T) {
+func TestSessionBindingInterruptsInFlightTurnAndPreservesContext(t *testing.T) {
 	srv, acct := newTestHarness(false, true)
-	calls := 0
+	var calls atomic.Int32
+	turn1Started := make(chan struct{})
+	turn1Cancelled := make(chan struct{})
+	var turn2CID atomic.Value
+
 	acct.Client = &mockUpstream{
 		streamFn: func(ctx context.Context, p string, opts gemini.StreamOptions, onFrame func(*gemini.LineParseResult) error) (*gemini.StreamResponse, error) {
-			calls++
-			if calls == 1 {
+			n := calls.Add(1)
+			switch n {
+			case 1:
 				return emitSingleTurn("c_live", "r_1", "rc_1", "ctx_1", "ok")(ctx, p, opts, onFrame)
+			case 2:
+				close(turn1Started)
+				<-ctx.Done()
+				close(turn1Cancelled)
+				return nil, transport.NewUpstreamError("request cancelled", 499, "client_cancelled", nil, context.Canceled)
+			default:
+				if len(opts.Metadata) > 0 {
+					if cid, ok := opts.Metadata[0].(string); ok {
+						turn2CID.Store(cid)
+					}
+				}
+				return emitSingleTurn("c_live", "r_2", "rc_2", "ctx_2", "re-sent cleanly")(ctx, p, opts, onFrame)
 			}
-			// Simulate client cancelling before any upstream frame arrives.
-			return nil, transport.NewUpstreamError("request cancelled", 499, "client_cancelled", nil, context.Canceled)
 		},
 	}
 
-	if w := postChatWithSession(t, srv, "audit", "tg_cancel_0", map[string]any{
+	if w := postChatWithSession(t, srv, "audit", "tg_interrupt_0", map[string]any{
 		"model":    testModel.ModelName,
 		"messages": []any{map[string]any{"role": "user", "content": "turn 0"}},
 	}); w.Code != 200 {
@@ -319,11 +335,137 @@ func TestSessionBindingEvictedOnSilentCancel(t *testing.T) {
 		t.Fatalf("expected 1 binding after turn 0")
 	}
 
-	_ = postChatWithSession(t, srv, "audit", "tg_cancel_0", map[string]any{
+	turn1Done := make(chan int, 1)
+	go func() {
+		w1 := postChatWithSession(t, srv, "audit", "tg_interrupt_0", map[string]any{
+			"model":    testModel.ModelName,
+			"messages": []any{map[string]any{"role": "user", "content": "slow turn"}},
+		})
+		turn1Done <- w1.Code
+	}()
+
+	<-turn1Started
+
+	w2 := postChatWithSession(t, srv, "audit", "tg_interrupt_0", map[string]any{
 		"model":    testModel.ModelName,
-		"messages": []any{map[string]any{"role": "user", "content": "turn 1 stalled"}},
+		"messages": []any{map[string]any{"role": "user", "content": "new interrupting message"}},
 	})
-	if srv.sessionBindingLen() != 0 {
-		t.Fatalf("expected binding evicted after silent cancel before first frame, got %d", srv.sessionBindingLen())
+	if w2.Code != 200 {
+		t.Fatalf("expected interrupting turn 2 to succeed, got %d: %s", w2.Code, w2.Body.String())
+	}
+	select {
+	case <-turn1Cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("expected in-flight turn 1 upstream context to be cancelled by turn 2")
+	}
+	<-turn1Done
+	if got, _ := turn2CID.Load().(string); got != "c_live" {
+		t.Fatalf("expected interrupting turn 2 to reuse bound CID c_live, got %q", got)
+	}
+	if srv.sessionBindingLen() != 1 {
+		t.Fatalf("expected binding preserved after interrupt, got %d", srv.sessionBindingLen())
+	}
+}
+
+func TestSessionBindingPreservedOnTransientErrorsUntilThreshold(t *testing.T) {
+	srv, _ := newTestHarness(false, true)
+	key := sessionBindingKey(AuthScope{OK: true, Token: "audit", Pool: true}, "tg_protect_0")
+	seed := func() {
+		srv.putSessionBinding(sessionBinding{
+			Key:       key,
+			AccountID: "acct1",
+			Model:     testModel.ModelName,
+			Meta:      gemini.BuildContinuationMetadata("c_long", "r_10", "rc_10", "ctx_10"),
+			Turn:      10,
+			NextLen:   2,
+		})
+	}
+	seed()
+
+	// client_cancelled and upstream_error_reply must never evict a bound session.
+	for range 5 {
+		if srv.handleSessionBindingError(key, "client_cancelled", 499) {
+			t.Fatal("client_cancelled must not evict session binding")
+		}
+		if srv.handleSessionBindingError(key, "upstream_error_reply", 502) {
+			t.Fatal("upstream_error_reply must not evict session binding")
+		}
+	}
+	if srv.getSessionBinding(key) == nil {
+		t.Fatal("expected binding preserved after client_cancelled and upstream_error_reply")
+	}
+
+	// 1-2 hard continuation errors keep the binding; a successful save resets FailCount.
+	if srv.handleSessionBindingError(key, "upstream_stalled", 504) {
+		t.Fatal("1st stall should not evict binding")
+	}
+	if srv.handleSessionBindingError(key, "empty_upstream_response", 502) {
+		t.Fatal("2nd failure should not evict binding")
+	}
+	if b := srv.getSessionBinding(key); b == nil || b.FailCount != 2 {
+		t.Fatalf("expected FailCount=2 before threshold, got %+v", b)
+	}
+	seed()
+	if b := srv.getSessionBinding(key); b == nil || b.FailCount != 0 {
+		t.Fatalf("expected FailCount reset to 0 after success, got %+v", b)
+	}
+
+	// 3 consecutive hard continuation failures evict the binding.
+	if srv.handleSessionBindingError(key, "upstream_stalled", 504) ||
+		srv.handleSessionBindingError(key, "upstream_stalled", 504) ||
+		!srv.handleSessionBindingError(key, "upstream_stalled", 504) {
+		t.Fatal("expected eviction only on 3rd consecutive hard continuation failure")
+	}
+	if srv.getSessionBinding(key) != nil {
+		t.Fatal("expected binding evicted after 3 consecutive hard failures")
+	}
+
+	// Explicit 404/410 thread rejection evicts immediately.
+	seed()
+	if !srv.handleSessionBindingError(key, "upstream_http_error", http.StatusNotFound) {
+		t.Fatal("expected 404 thread rejection to evict binding immediately")
+	}
+	if srv.getSessionBinding(key) != nil {
+		t.Fatal("expected binding gone after 404 eviction")
+	}
+}
+
+func TestBoundSingleTurnRetryDoesNotForkBlankConversation(t *testing.T) {
+	srv, acct := newTestHarness(false, true)
+	calls := 0
+	var retryCID string
+	acct.Client = &mockUpstream{
+		streamFn: func(ctx context.Context, p string, opts gemini.StreamOptions, onFrame func(*gemini.LineParseResult) error) (*gemini.StreamResponse, error) {
+			calls++
+			switch calls {
+			case 1:
+				return emitSingleTurn("c_bound", "r_1", "rc_1", "ctx_1", "turn 1 ok")(ctx, p, opts, onFrame)
+			case 2:
+				return nil, transport.NewUpstreamError("upstream stalled", 504, "upstream_stalled", nil, nil)
+			default:
+				if len(opts.Metadata) > 0 {
+					retryCID, _ = opts.Metadata[0].(string)
+				}
+				return emitSingleTurn("c_bound", "r_2", "rc_2", "ctx_2", "recovered in same thread")(ctx, p, opts, onFrame)
+			}
+		},
+	}
+
+	if w := postChatWithSession(t, srv, "audit", "tg_bound_retry", map[string]any{
+		"model":    testModel.ModelName,
+		"messages": []any{map[string]any{"role": "user", "content": "turn 1"}},
+	}); w.Code != 200 {
+		t.Fatalf("turn 1 failed: %d", w.Code)
+	}
+
+	w2 := postChatWithSession(t, srv, "audit", "tg_bound_retry", map[string]any{
+		"model":    testModel.ModelName,
+		"messages": []any{map[string]any{"role": "user", "content": "continue"}},
+	})
+	if w2.Code != 200 {
+		t.Fatalf("expected turn 2 retry to succeed, got %d: %s", w2.Code, w2.Body.String())
+	}
+	if retryCID != "c_bound" {
+		t.Fatalf("expected single-turn bound retry to keep CID c_bound, got %q", retryCID)
 	}
 }

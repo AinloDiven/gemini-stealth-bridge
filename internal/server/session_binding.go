@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/gemini"
@@ -20,9 +21,16 @@ import (
 )
 
 const (
-	defaultSessionBindingTTL = 24 * time.Hour
-	defaultSessionBindingMax = 1024
+	defaultSessionBindingTTL             = 24 * time.Hour
+	defaultSessionBindingMax             = 1024
+	sessionBindingMaxConsecutiveFailures = 3
+	sessionInterruptWaitTimeout          = 2 * time.Second
 )
+
+type activeSessionTurn struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
 
 var reSessionID = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
@@ -68,9 +76,111 @@ type sessionBinding struct {
 	Model       string    `json:"model"`
 	Meta        []any     `json:"meta"`
 	Turn        int       `json:"turn,omitempty"`
+	FailCount   int       `json:"failCount,omitempty"`
 	NextLen     int       `json:"nextLen"`
 	HistoryHash string    `json:"historyHash"`
 	At          time.Time `json:"at"`
+}
+
+// beginSessionBindingTurn registers the current turn for an explicit non-temporary
+// X-GSB-Session. If an earlier turn for the same session is still in flight, it
+// cancels that turn immediately and waits briefly for its upstream stream to stop
+// before the new turn reads the binding and dispatches to Gemini.
+func (s *Server) beginSessionBindingTurn(ctx context.Context, scope AuthScope, body map[string]any) (context.Context, func()) {
+	sid := sessionIDFromContext(ctx)
+	if sid == "" || s.cfgSnapshot().Temporary {
+		return ctx, func() {}
+	}
+	if tempReq, _ := body["temporary"].(bool); tempReq {
+		return ctx, func() {}
+	}
+	bindKey := sessionBindingKey(scope, sid)
+	turnCtx, cancel := context.WithCancel(ctx)
+	cur := &activeSessionTurn{
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+
+	s.mu.Lock()
+	if s.activeBindings == nil {
+		s.activeBindings = make(map[string]*activeSessionTurn)
+	}
+	prev := s.activeBindings[bindKey]
+	s.activeBindings[bindKey] = cur
+	s.mu.Unlock()
+
+	release := sync.OnceFunc(func() {
+		cancel()
+		s.mu.Lock()
+		if s.activeBindings[bindKey] == cur {
+			delete(s.activeBindings, bindKey)
+		}
+		s.mu.Unlock()
+		close(cur.done)
+	})
+
+	if prev != nil {
+		prev.cancel()
+		timer := time.NewTimer(sessionInterruptWaitTimeout)
+		select {
+		case <-prev.done:
+		case <-turnCtx.Done():
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+
+	return turnCtx, release
+}
+
+// handleSessionBindingError protects long-lived explicit X-GSB-Session bindings
+// from losing context on user interrupts or single transient failures. It evicts
+// the binding only on hard thread-rejection 4xx responses or after repeated
+// consecutive continuation failures, and reports whether eviction occurred.
+func (s *Server) handleSessionBindingError(bindKey, errCode string, errStatus int) bool {
+	if bindKey == "" {
+		return false
+	}
+	switch errCode {
+	case "upstream_http_error":
+		if errStatus == http.StatusBadRequest || errStatus == http.StatusNotFound || errStatus == http.StatusGone {
+			s.deleteSessionBinding(bindKey)
+			return true
+		}
+		if errStatus < 500 {
+			return false
+		}
+	case "empty_upstream_response",
+		"incomplete_upstream_response",
+		"upstream_error",
+		"upstream_connect_timeout",
+		"upstream_stalled",
+		"upstream_timeout":
+		// Count consecutive continuation failures below; do not wipe on a single hiccup.
+	default:
+		// Never evict on client_cancelled, upstream_error_reply, session_busy,
+		// auth/quota/rate-limit, or tool errors.
+		return false
+	}
+
+	evicted := false
+	changed := false
+	s.mu.Lock()
+	if b, ok := s.bindings[bindKey]; ok {
+		b.FailCount++
+		changed = true
+		if b.FailCount >= sessionBindingMaxConsecutiveFailures {
+			delete(s.bindings, bindKey)
+			evicted = true
+		} else {
+			s.bindings[bindKey] = b
+		}
+	}
+	s.mu.Unlock()
+	if changed {
+		s.flushSessionBindingsToDisk()
+	}
+	return evicted
 }
 
 func (s *Server) sessionBindingsDiskPath() string {
