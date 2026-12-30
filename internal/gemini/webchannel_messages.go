@@ -177,6 +177,9 @@ func ParseWebChannelPayload(pb []byte) (WebChannelUpdate, bool) {
 				u.CardFallbackText = string(alt.Bytes)
 			}
 		}
+		if f38Sources := parseWebChannelSearchToolSources(f5Fields); len(f38Sources) > 0 {
+			u.GroundingSources = MergeGroundingSources(u.GroundingSources, f38Sources)
+		}
 		if f38, ok, err := proto.SubMessage(f5Fields, 38); err == nil && ok {
 			if t1, ok, err := proto.SubMessage(f38, 1); err == nil && ok {
 				if th, ok := proto.Get(t1, 1); ok {
@@ -362,12 +365,78 @@ func parseWebChannelWebGrounding(f3Fields []proto.Field) []GroundingSource {
 			}
 			var title, snippet string
 			if tf, ok := proto.Get(src, 2); ok {
-				title = string(tf.Bytes)
+				title = strings.TrimSpace(string(tf.Bytes))
+			}
+			if title == "" {
+				if site, ok := proto.Get(src, 7); ok {
+					title = strings.TrimSpace(string(site.Bytes))
+				}
 			}
 			if sf, ok := proto.Get(src, 4); ok {
 				snippet = string(sf.Bytes)
 			}
 			out = append(out, GroundingSource{URL: u, Title: title, Snippet: snippet})
+		}
+	}
+	return out
+}
+
+func isStaticIconOrFaviconURL(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "" {
+		return true
+	}
+	return strings.Contains(low, "gstatic.com") ||
+		strings.Contains(low, "googleusercontent.com") ||
+		strings.Contains(low, "favicon") ||
+		strings.HasSuffix(low, ".ico") ||
+		strings.HasSuffix(low, ".svg")
+}
+
+// parseWebChannelSearchToolSources extracts real web search URLs and titles
+// from f5.f38.f2.f8 ("Searched the web" tool source cards). Google always emits
+// these on Google Search turns even when post-hoc inline verification (f5.f3)
+// is empty (for example on persona-styled summaries).
+func parseWebChannelSearchToolSources(f5Fields []proto.Field) []GroundingSource {
+	var out []GroundingSource
+	for _, f38Field := range proto.GetAll(f5Fields, 38) {
+		if f38Field.Wire != proto.WireBytes || len(f38Field.Bytes) == 0 {
+			continue
+		}
+		f38, err := proto.Decode(f38Field.Bytes)
+		if err != nil {
+			continue
+		}
+		for _, toolCardField := range proto.GetAll(f38, 2) {
+			if toolCardField.Wire != proto.WireBytes || len(toolCardField.Bytes) == 0 {
+				continue
+			}
+			toolCard, err := proto.Decode(toolCardField.Bytes)
+			if err != nil {
+				continue
+			}
+			for _, srcField := range proto.GetAll(toolCard, 8) {
+				if srcField.Wire != proto.WireBytes || len(srcField.Bytes) == 0 {
+					continue
+				}
+				src, err := proto.Decode(srcField.Bytes)
+				if err != nil {
+					continue
+				}
+				uf, ok := proto.Get(src, 2)
+				if !ok || uf.Wire != proto.WireBytes {
+					continue
+				}
+				u := stripTextFragment(strings.TrimSpace(string(uf.Bytes)))
+				if (!strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://")) || isStaticIconOrFaviconURL(u) {
+					continue
+				}
+				var title string
+				if tf, ok := proto.Get(src, 3); ok && tf.Wire == proto.WireBytes {
+					title = strings.TrimSpace(string(tf.Bytes))
+				}
+				out = append(out, GroundingSource{URL: u, Title: title})
+			}
 		}
 	}
 	return out

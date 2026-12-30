@@ -991,3 +991,74 @@ func TestWebChannelHARAlignedAttachmentsGroundingMediaAndAuto(t *testing.T) {
 		t.Fatalf("expected non-empty image turn with ack, got resp=%+v ack=%v imgs=%+v", respImg, sawImgAck, gotImgs)
 	}
 }
+
+func TestParseWebChannelSearchToolSourcesF38(t *testing.T) {
+	// Build a WebChannel frame whose f5.f3 is empty, while f5.f38.f2.f8 carries
+	// "Searched the web" source cards (including a favicon URL that must be skipped).
+	var pb proto.Writer
+	pb.Message(2, func(m2 *proto.Writer) {
+		m2.Uint(1, 1)
+		m2.Message(7, func(m7 *proto.Writer) {
+			m7.Message(1, func(m1 *proto.Writer) {
+				m1.Message(4, func(m4 *proto.Writer) {
+					m4.Message(4, func(m44 *proto.Writer) {
+						m44.Message(2, func(ids *proto.Writer) {
+							ids.String(1, "c_f38")
+							ids.String(2, "r_f38")
+						})
+						m44.Message(5, func(f5 *proto.Writer) {
+							f5.String(1, "rc_f38")
+							f5.Message(2, func(b2 *proto.Writer) {
+								b2.String(1, "今日科技新闻摘要")
+							})
+							f5.Message(9, func(b9 *proto.Writer) {
+								b9.Uint(1, 2)
+							})
+							f5.Message(38, func(f38 *proto.Writer) {
+								f38.Message(1, func(t1 *proto.Writer) {
+									t1.String(1, "Checking news")
+								})
+								f38.Message(2, func(card *proto.Writer) {
+									card.String(2, "Searched the web")
+									card.String(3, "Google Search")
+									card.Message(8, func(s *proto.Writer) {
+										s.String(1, "https://t1.gstatic.com/faviconV2?url=https://news.cn/")
+										s.String(2, "https://www.news.cn/tech/1.html#:~:text=hello")
+										s.String(3, "新华社评出2026年国际十大新闻")
+									})
+									card.Message(8, func(s *proto.Writer) {
+										s.String(1, "https://t1.gstatic.com/faviconV2?url=https://ithome.com/")
+										s.String(2, "https://www.ithome.com/1/047/302.htm")
+										s.String(3, "IT之家科技快讯")
+									})
+									card.Message(8, func(s *proto.Writer) {
+										// Static icon URL must be ignored
+										s.String(2, "https://t3.gstatic.com/faviconV2?url=https://example.com/")
+										s.String(3, "Favicon")
+									})
+								})
+							})
+						})
+					})
+				})
+			})
+		})
+	})
+
+	u, ok := ParseWebChannelPayload(pb.Bytes())
+	if !ok {
+		t.Fatal("ParseWebChannelPayload returned ok=false")
+	}
+	if u.Thoughts != "Checking news" {
+		t.Fatalf("Thoughts = %q, want Checking news", u.Thoughts)
+	}
+	if len(u.GroundingSources) != 2 {
+		t.Fatalf("expected 2 grounding sources from f5.f38.f2.f8, got %+v", u.GroundingSources)
+	}
+	if u.GroundingSources[0].URL != "https://www.news.cn/tech/1.html" || u.GroundingSources[0].Title != "新华社评出2026年国际十大新闻" {
+		t.Fatalf("unexpected source[0]: %+v", u.GroundingSources[0])
+	}
+	if u.GroundingSources[1].URL != "https://www.ithome.com/1/047/302.htm" || u.GroundingSources[1].Title != "IT之家科技快讯" {
+		t.Fatalf("unexpected source[1]: %+v", u.GroundingSources[1])
+	}
+}
