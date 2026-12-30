@@ -327,6 +327,14 @@ func (s *Session) StreamWithHeaders(ctx context.Context, onHeaders func(status i
 	return nil
 }
 
+// LastAID returns the highest WebChannel array ID observed on this session.
+func (s *Session) LastAID() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.lastAID.Load()
+}
+
 func (s *Session) trackAID(frames []Frame) {
 	for _, f := range frames {
 		for {

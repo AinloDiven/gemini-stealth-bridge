@@ -1062,3 +1062,266 @@ func TestParseWebChannelSearchToolSourcesF38(t *testing.T) {
 		t.Fatalf("unexpected source[1]: %+v", u.GroundingSources[1])
 	}
 }
+
+func TestRunWebChannelTurnReopensBackwardGETOnMidTurnEOF(t *testing.T) {
+	proofSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(proof.Proof{
+			Proof: "!reopen-proof",
+			Salt:  "00112233445566778899aabbccddeeff",
+			Text:  "long search turn",
+		})
+	}))
+	defer proofSrv.Close()
+
+	b64 := base64.StdEncoding.EncodeToString
+	thinkSearch := b64(encodeTestWebChannelPayload("c_long", "r_long", "rc_long", "", "Searching multiple sources", "", "", "56fdd199312815e2", "Helium High", 1, false, &ActionStatus{
+		ToolID:         "google",
+		ToolTitle:      "Google Search",
+		StatusTemplate: "Searching the web",
+	}))
+	partial1 := b64(encodeTestWebChannelPayload("c_long", "r_long", "rc_long", "前半段正文", "Searching multiple sources", "", "", "56fdd199312815e2", "Helium High", 1, false, nil))
+	partial2 := b64(encodeTestWebChannelPayload("c_long", "r_long", "rc_long", "前半段正文，继续补充", "Searching multiple sources", "", "", "56fdd199312815e2", "Helium High", 1, false, nil))
+	finalDone := b64(encodeTestWebChannelPayload("c_long", "r_long", "rc_long", "前半段正文，继续补充，完整收尾！", "Searching multiple sources", "", "", "56fdd199312815e2", "Helium High", 2, false, nil))
+	tokFrame := b64(encodeTestWebChannelPayload("c_long", "r_long", "", "", "", "Aw_REOPEN_TOK", "", "", "", 0, false, nil))
+
+	var (
+		mu           sync.Mutex
+		seenAIDs     []string
+		sawAck       bool
+		sawTerminate bool
+	)
+	sc, err := transport.NewStealthClient(transport.ClientConfig{
+		CustomDoer: &wcStubDoer{
+			fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+				q := req.URL.Query()
+				var rawBody []byte
+				if req.Body != nil {
+					rawBody, _ = io.ReadAll(req.Body)
+				}
+				switch {
+				case q.Get("CVER") == "22":
+					return &fhttp.Response{
+						StatusCode: 200,
+						Header:     fhttp.Header{"X-Http-Session-Id": []string{"GSID-REOPEN"}},
+						Body:       io.NopCloser(strings.NewReader(wrapWebChannelFrame(0, "c", "SID-REOPEN"))),
+					}, nil
+				case q.Get("TYPE") == "xmlhttp":
+					aid := q.Get("AID")
+					mu.Lock()
+					seenAIDs = append(seenAIDs, aid)
+					call := len(seenAIDs)
+					mu.Unlock()
+					var body string
+					switch call {
+					case 1:
+						// First ~45s backward GET closes cleanly mid-answer without Done or IgA=.
+						body = wrapWebChannelFrame(1, "noop") +
+							wrapWebChannelFrame(2, "CgA=") +
+							wrapWebChannelFrame(3, thinkSearch) +
+							wrapWebChannelFrame(4, partial1)
+					case 2:
+						// Second backward GET rotates again mid-answer.
+						body = wrapWebChannelFrame(5, partial2)
+					case 3:
+						// Third backward GET completes the answer and closes the channel.
+						body = wrapWebChannelFrame(6, finalDone) +
+							wrapWebChannelFrame(7, tokFrame) +
+							wrapWebChannelFrame(8, "IgA=")
+					default:
+						t.Errorf("unexpected extra xmlhttp GET #%d (AID=%s)", call, aid)
+					}
+					return &fhttp.Response{
+						StatusCode: 200,
+						Header:     fhttp.Header{},
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				case q.Get("TYPE") == "terminate":
+					mu.Lock()
+					sawTerminate = true
+					mu.Unlock()
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+				case strings.Contains(string(rawBody), "ofs=2"):
+					mu.Lock()
+					sawAck = true
+					mu.Unlock()
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+				default:
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+				}
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		gotDone  bool
+		gotToken string
+		deltas   []string
+	)
+	resp, err := runWebChannelTurn(context.Background(), WebChannelTurnParams{
+		StealthClient: sc,
+		ProofClient:   proof.NewClient(proofSrv.URL),
+		CookieHeader:  "SAPISID=test",
+		Model:         &ModelInfo{ModelID: "56fdd199312815e2", ModelNumber: 1, Capacity: 2},
+		Prompt:        "long search turn",
+	}, func(u *LineParseResult) error {
+		if u.ContextToken != "" {
+			gotToken = u.ContextToken
+		}
+		for _, fr := range u.Frames {
+			if fr.Text != "" {
+				deltas = append(deltas, fr.Text)
+			}
+			if fr.Done {
+				gotDone = true
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runWebChannelTurn failed across backward GET rotation: %v", err)
+	}
+	if !gotDone || gotToken != "Aw_REOPEN_TOK" || resp.Body != "前半段正文，继续补充，完整收尾！" {
+		t.Fatalf("unexpected completion state: done=%v token=%q resp=%+v deltas=%v", gotDone, gotToken, resp, deltas)
+	}
+	if !sawAck || !sawTerminate {
+		t.Fatalf("expected ack and terminate, got ack=%v term=%v", sawAck, sawTerminate)
+	}
+	mu.Lock()
+	gotAIDs := append([]string(nil), seenAIDs...)
+	mu.Unlock()
+	if strings.Join(gotAIDs, ",") != "0,4,5" {
+		t.Fatalf("xmlhttp AID sequence = %v, want [0 4 5]", gotAIDs)
+	}
+}
+
+func TestRunWebChannelTurnStopsReopenOnChannelCloseOrEmptyEOF(t *testing.T) {
+	proofSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(proof.Proof{Proof: "!p", Salt: "00112233445566778899aabbccddeeff", Text: "hi"})
+	}))
+	defer proofSrv.Close()
+
+	b64 := base64.StdEncoding.EncodeToString
+	partial := b64(encodeTestWebChannelPayload("c_end", "r_end", "rc_end", "partial", "", "", "", "56fdd199312815e2", "Helium", 1, false, nil))
+	doneNoTok := b64(encodeTestWebChannelPayload("c_end", "r_end", "rc_end", "done no tok", "", "", "", "56fdd199312815e2", "Helium", 2, false, nil))
+
+	t.Run("IgA_sentinel_stops_reopen", func(t *testing.T) {
+		var calls int
+		sc, _ := transport.NewStealthClient(transport.ClientConfig{
+			CustomDoer: &wcStubDoer{fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+				q := req.URL.Query()
+				switch {
+				case q.Get("CVER") == "22":
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{"X-Http-Session-Id": []string{"G1"}}, Body: io.NopCloser(strings.NewReader(wrapWebChannelFrame(0, "c", "S1")))}, nil
+				case q.Get("TYPE") == "xmlhttp":
+					calls++
+					body := wrapWebChannelFrame(1, partial) + wrapWebChannelFrame(2, "IgA=")
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+				default:
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+				}
+			}},
+		})
+		resp, err := runWebChannelTurn(context.Background(), WebChannelTurnParams{
+			StealthClient: sc, ProofClient: proof.NewClient(proofSrv.URL), CookieHeader: "SAPISID=test", Prompt: "hi",
+		}, nil)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if calls != 1 || resp.Body != "partial" {
+			t.Fatalf("expected 1 xmlhttp call after IgA=, got calls=%d resp=%+v", calls, resp)
+		}
+	})
+
+	t.Run("stop_control_frame_stops_reopen", func(t *testing.T) {
+		var calls int
+		sc, _ := transport.NewStealthClient(transport.ClientConfig{
+			CustomDoer: &wcStubDoer{fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+				q := req.URL.Query()
+				switch {
+				case q.Get("CVER") == "22":
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{"X-Http-Session-Id": []string{"G2"}}, Body: io.NopCloser(strings.NewReader(wrapWebChannelFrame(0, "c", "S2")))}, nil
+				case q.Get("TYPE") == "xmlhttp":
+					calls++
+					body := wrapWebChannelFrame(1, partial) + wrapWebChannelFrame(2, "stop")
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+				default:
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+				}
+			}},
+		})
+		_, err := runWebChannelTurn(context.Background(), WebChannelTurnParams{
+			StealthClient: sc, ProofClient: proof.NewClient(proofSrv.URL), CookieHeader: "SAPISID=test", Prompt: "hi",
+		}, nil)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("expected 1 xmlhttp call after stop, got %d", calls)
+		}
+	})
+
+	t.Run("repeated_empty_EOFs_bounded", func(t *testing.T) {
+		var calls int
+		sc, _ := transport.NewStealthClient(transport.ClientConfig{
+			CustomDoer: &wcStubDoer{fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+				q := req.URL.Query()
+				switch {
+				case q.Get("CVER") == "22":
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{"X-Http-Session-Id": []string{"G3"}}, Body: io.NopCloser(strings.NewReader(wrapWebChannelFrame(0, "c", "S3")))}, nil
+				case q.Get("TYPE") == "xmlhttp":
+					calls++
+					body := ""
+					if calls == 1 {
+						body = wrapWebChannelFrame(1, partial)
+					}
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+				default:
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+				}
+			}},
+		})
+		_, err := runWebChannelTurn(context.Background(), WebChannelTurnParams{
+			StealthClient: sc, ProofClient: proof.NewClient(proofSrv.URL), CookieHeader: "SAPISID=test", Prompt: "hi",
+		}, nil)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		// 1 initial partial GET + webChannelMaxEmptyEOFs (2) empty follow-ups, then stops cleanly.
+		if calls != 1+webChannelMaxEmptyEOFs {
+			t.Fatalf("expected %d xmlhttp calls, got %d", 1+webChannelMaxEmptyEOFs, calls)
+		}
+	})
+
+	t.Run("done_with_IgA_skips_grace_and_extra_polls", func(t *testing.T) {
+		var calls int
+		sc, _ := transport.NewStealthClient(transport.ClientConfig{
+			CustomDoer: &wcStubDoer{fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+				q := req.URL.Query()
+				switch {
+				case q.Get("CVER") == "22":
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{"X-Http-Session-Id": []string{"G4"}}, Body: io.NopCloser(strings.NewReader(wrapWebChannelFrame(0, "c", "S4")))}, nil
+				case q.Get("TYPE") == "xmlhttp":
+					calls++
+					body := wrapWebChannelFrame(1, doneNoTok) + wrapWebChannelFrame(2, "IgA=")
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+				default:
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+				}
+			}},
+		})
+		start := time.Now()
+		resp, err := runWebChannelTurn(context.Background(), WebChannelTurnParams{
+			StealthClient: sc, ProofClient: proof.NewClient(proofSrv.URL), CookieHeader: "SAPISID=test", Prompt: "hi",
+		}, nil)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if calls != 1 || resp.Body != "done no tok" || elapsed > time.Second {
+			t.Fatalf("expected fast 1-call completion on done+IgA=, got calls=%d elapsed=%v resp=%+v", calls, elapsed, resp)
+		}
+	})
+}

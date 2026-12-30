@@ -38,8 +38,11 @@ type WebChannelTurnParams struct {
 }
 
 const (
-	webChannelPostDoneGrace = 2 * time.Second
-	webChannelPollTimeout   = 3 * time.Second
+	webChannelPostDoneGrace    = 2 * time.Second
+	webChannelPollTimeout      = 3 * time.Second
+	webChannelMaxStreamReopens = 24
+	webChannelMaxEmptyEOFs     = 2
+	webChannelEmptyEOFBackoff  = 50 * time.Millisecond
 )
 
 func runWebChannelTurn(
@@ -174,6 +177,7 @@ func runWebChannelTurn(
 		sawFinalVideoReply bool
 		sawCandidate       bool
 		sawDone            bool
+		sawChannelClosed   bool
 		frameCount         int
 		firstFrameAt       time.Time
 		lastFrameAt        time.Time
@@ -198,8 +202,28 @@ func runWebChannelTurn(
 				if b64s == "noop" || b64s == "c" {
 					continue
 				}
+				if b64s == "stop" {
+					mu.Lock()
+					sawChannelClosed = true
+					doneNow := sawDone
+					mu.Unlock()
+					if doneNow {
+						return true, nil
+					}
+					continue
+				}
 				raw, derr := decodeBase64Payload(b64s)
 				if derr != nil {
+					continue
+				}
+				if isWebChannelStreamEnd(raw) {
+					mu.Lock()
+					sawChannelClosed = true
+					doneNow := sawDone
+					mu.Unlock()
+					if doneNow {
+						return true, nil
+					}
 					continue
 				}
 				u, ok := ParseWebChannelPayload(raw)
@@ -422,23 +446,71 @@ func runWebChannelTurn(
 	streamDone := make(chan struct{})
 	go func() {
 		defer close(streamDone)
-		err := sess.StreamWithHeaders(streamCtx, func(status int) {
-			if status == 200 {
-				frameWatch.Arm(noFrameTimeout)
-			}
-		}, func(frames []webchannel.Frame) bool {
-			stop, err := processFrames(frames)
+		var (
+			armedWatchdog bool
+			reopens       int
+			emptyEOFs     int
+		)
+		for {
+			aidBefore := sess.LastAID()
+			stopped := false
+			err := sess.StreamWithHeaders(streamCtx, func(status int) {
+				if status == 200 && !armedWatchdog {
+					armedWatchdog = true
+					frameWatch.Arm(noFrameTimeout)
+				}
+			}, func(frames []webchannel.Frame) bool {
+				stop, perr := processFrames(frames)
+				if perr != nil {
+					mu.Lock()
+					cbErr = perr
+					mu.Unlock()
+					stopped = true
+					return true
+				}
+				if stop {
+					stopped = true
+					return true
+				}
+				return false
+			})
 			if err != nil {
 				mu.Lock()
-				cbErr = err
+				streamErr = err
 				mu.Unlock()
-				return true
+				break
 			}
-			return stop
-		})
-		mu.Lock()
-		streamErr = err
-		mu.Unlock()
+
+			mu.Lock()
+			finished := stopped || sawDone || sawChannelClosed || cbErr != nil
+			mu.Unlock()
+			if finished || streamCtx.Err() != nil {
+				break
+			}
+
+			// Google's WebChannel server closes each backward long-poll GET after
+			// ~45-47s with a clean HTTP 200 EOF while a long turn (multi-search,
+			// deep thinking, media generation) is still running. Reopen immediately
+			// with the updated AID unless the channel stopped advancing.
+			if sess.LastAID() <= aidBefore {
+				emptyEOFs++
+				if emptyEOFs >= webChannelMaxEmptyEOFs {
+					break
+				}
+				select {
+				case <-streamCtx.Done():
+					return
+				case <-time.After(webChannelEmptyEOFBackoff):
+				}
+			} else {
+				emptyEOFs = 0
+			}
+
+			reopens++
+			if reopens > webChannelMaxStreamReopens {
+				break
+			}
+		}
 	}()
 
 	// Match the web app's ordering: open backward stream right after ofs=0, then send ofs=1.
@@ -528,13 +600,15 @@ func runWebChannelTurn(
 	// backward frames arrive; poll briefly if no content has arrived yet.
 	mu.Lock()
 	hasContent := lastText != "" || sawGeneratedImage || sawGeneratedVideo
+	chanClosed := sawChannelClosed
 	mu.Unlock()
-	if !hasContent && contCID != "" && ctx.Err() == nil {
+	if !hasContent && !chanClosed && contCID != "" && ctx.Err() == nil {
 		for i := 0; i < 4; i++ {
 			mu.Lock()
 			hasContent = lastText != "" || sawGeneratedImage || sawGeneratedVideo
+			chanClosed = sawChannelClosed
 			mu.Unlock()
-			if hasContent {
+			if hasContent || chanClosed {
 				break
 			}
 			pCtx, pCancel := context.WithTimeout(ctx, webChannelPollTimeout)
@@ -549,17 +623,20 @@ func runWebChannelTurn(
 		}
 	}
 
-	// If ContextToken (f26) has not arrived yet, run up to 2 short Polls to capture it.
+	// If ContextToken (f26) has not arrived yet after completion, run up to 2 short Polls to capture it.
 	mu.Lock()
 	hasContent = lastText != "" || sawGeneratedImage || sawGeneratedVideo
 	curToken = contextToken
+	done := sawDone
+	chanClosed = sawChannelClosed
 	mu.Unlock()
-	if hasContent && curToken == "" && ctx.Err() == nil {
+	if done && hasContent && curToken == "" && !chanClosed && ctx.Err() == nil {
 		for i := 0; i < 2; i++ {
 			mu.Lock()
 			hasTok := contextToken != ""
+			chanClosed = sawChannelClosed
 			mu.Unlock()
-			if hasTok {
+			if hasTok || chanClosed {
 				break
 			}
 			pCtx, pCancel := context.WithTimeout(ctx, webChannelPollTimeout)
@@ -622,6 +699,12 @@ func decodeBase64Payload(s string) ([]byte, error) {
 		return raw, nil
 	}
 	return base64.RawStdEncoding.DecodeString(s)
+}
+
+// isWebChannelStreamEnd reports whether raw is the canonical WebChannel
+// processSession stream-end protobuf sentinel (field 4 empty bytes, base64 "IgA=").
+func isWebChannelStreamEnd(raw []byte) bool {
+	return len(raw) == 2 && raw[0] == 0x22 && raw[1] == 0x00
 }
 
 func isCancellationErr(err error) bool {
