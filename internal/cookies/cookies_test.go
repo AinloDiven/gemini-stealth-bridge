@@ -1124,3 +1124,113 @@ func TestSQLiteWALAndURISpecialChars(t *testing.T) {
 		t.Fatalf("expected wal_sap_123 from uncheckpointed WAL, got %q", res.Header)
 	}
 }
+
+func TestCredentialFileWebChannelFieldsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Round-trip with new fields populated + preservation on partial update.
+	path := filepath.Join(dir, "waa.json")
+	rec := CredentialFile{
+		Name:        "waa",
+		Email:       "waa@example.test",
+		Cookies:     "SAPISID=sap1; __Secure-1PSID=psid1",
+		Transport:   "webchannel",
+		WaaProofURL: "http://127.0.0.1:20136",
+		CookieOwner: "external",
+	}
+	if _, err := SaveCredentialFile(path, rec); err != nil {
+		t.Fatalf("SaveCredentialFile: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	rawStr := string(raw)
+	for _, wantKey := range []string{`"transport": "webchannel"`, `"waaProofUrl": "http://127.0.0.1:20136"`, `"cookieOwner": "external"`} {
+		if !strings.Contains(rawStr, wantKey) {
+			t.Fatalf("saved JSON missing %s:\n%s", wantKey, rawStr)
+		}
+	}
+	loaded, _, err := LoadAccountFile(path)
+	if err != nil {
+		t.Fatalf("LoadAccountFile: %v", err)
+	}
+	if loaded.Transport != "webchannel" || loaded.WaaProofURL != "http://127.0.0.1:20136" || loaded.CookieOwner != "external" {
+		t.Fatalf("unexpected loaded webchannel fields: %+v", loaded)
+	}
+
+	// Partial update omitting Transport/WaaProofURL/CookieOwner must preserve them.
+	if _, err := SaveCredentialFile(path, CredentialFile{
+		Name:    "waa",
+		Cookies: "SAPISID=sap2; __Secure-1PSID=psid2",
+	}); err != nil {
+		t.Fatalf("SaveCredentialFile partial update: %v", err)
+	}
+	reloaded, _, err := LoadAccountFile(path)
+	if err != nil {
+		t.Fatalf("LoadAccountFile after update: %v", err)
+	}
+	if reloaded.Transport != "webchannel" || reloaded.WaaProofURL != "http://127.0.0.1:20136" || reloaded.CookieOwner != "external" {
+		t.Fatalf("expected webchannel fields preserved on partial save, got %+v", reloaded)
+	}
+	if reloaded.Cookies != "SAPISID=sap2; __Secure-1PSID=psid2" {
+		t.Fatalf("expected updated cookies, got %q", reloaded.Cookies)
+	}
+
+	// 2. Backwards compatibility when fields are omitted (omitempty + legacy JSON).
+	legacyPath := filepath.Join(dir, "legacy.json")
+	if _, err := SaveCredentialFile(legacyPath, CredentialFile{
+		Name:    "legacy",
+		Email:   "legacy@example.test",
+		Cookies: "SAPISID=sap_leg",
+	}); err != nil {
+		t.Fatalf("SaveCredentialFile legacy: %v", err)
+	}
+	legacyRaw, err := os.ReadFile(legacyPath)
+	if err != nil {
+		t.Fatalf("ReadFile legacy: %v", err)
+	}
+	for _, forbidden := range []string{`"transport"`, `"waaProofUrl"`, `"cookieOwner"`} {
+		if strings.Contains(string(legacyRaw), forbidden) {
+			t.Fatalf("expected %s omitted when empty, got:\n%s", forbidden, string(legacyRaw))
+		}
+	}
+	legacyLoaded, _, err := LoadAccountFile(legacyPath)
+	if err != nil {
+		t.Fatalf("LoadAccountFile legacy: %v", err)
+	}
+	if legacyLoaded.Transport != "" || legacyLoaded.WaaProofURL != "" || legacyLoaded.CookieOwner != "" {
+		t.Fatalf("expected empty webchannel fields on legacy file, got %+v", legacyLoaded)
+	}
+
+	// ParseImportPayload should also preserve CredentialFile metadata fields.
+	hdr, parsedCred, err := ParseImportPayload(string(raw))
+	if err != nil || parsedCred == nil {
+		t.Fatalf("ParseImportPayload: hdr=%q cred=%v err=%v", hdr, parsedCred, err)
+	}
+	if parsedCred.Transport != "webchannel" || parsedCred.WaaProofURL != "http://127.0.0.1:20136" || parsedCred.CookieOwner != "external" {
+		t.Fatalf("ParseImportPayload lost CredentialFile fields: %+v", parsedCred)
+	}
+}
+
+func TestCanonicalHeaderFromDomainCookies(t *testing.T) {
+	entries := []DomainCookieEntry{
+		{Name: "SAPISID", Value: "evil_sap", Domain: ".evilgoogle.com", Path: "/"},
+		{Name: "SAPISID", Value: "sub_sap", Domain: "accounts.google.com", Path: "/"},
+		{Name: "SAPISID", Value: "root_sap", Domain: ".google.com", Path: "/"},
+		{Name: "SID", Value: "sid_1", Domain: ".google.com", Path: "/"},
+		{Name: "OSID", Value: "root_osid", Domain: ".google.com", Path: "/"},
+		{Name: "OSID", Value: "gemini_osid", Domain: "gemini.google.com", Path: "/"},
+		{Name: "__Secure-1PSID", Value: "psid_1", Domain: ".google.com", Path: "/"},
+		{Name: "UNRELATED_NON_ESSENTIAL", Value: "drop_me", Domain: ".google.com", Path: "/"},
+		{Name: "__Secure-1PSIDTS", Value: "deleted", Domain: ".google.com", Path: "/"},
+	}
+	got := CanonicalHeaderFromDomainCookies(entries)
+	want := "SID=sid_1; SAPISID=root_sap; OSID=gemini_osid; __Secure-1PSID=psid_1"
+	if got != want {
+		t.Fatalf("CanonicalHeaderFromDomainCookies() = %q, want %q", got, want)
+	}
+	if empty := CanonicalHeaderFromDomainCookies(nil); empty != "" {
+		t.Fatalf("CanonicalHeaderFromDomainCookies(nil) = %q, want empty", empty)
+	}
+}

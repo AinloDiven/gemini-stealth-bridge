@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -302,5 +303,114 @@ func TestReadInteractiveCookieInput_SingleLineAndMultilineJSON(t *testing.T) {
 	}
 	if cookies.ExtractSAPISID(hdrNS) != "sap_ns" || cookies.ParseHeader(hdrNS)["OSID"] != "o_ns" {
 		t.Fatalf("unexpected multiline Netscape cookies: %q", hdrNS)
+	}
+}
+
+func TestStageAndPersistAccountImport_PropagatesTransportOptions(t *testing.T) {
+	home := t.TempDir()
+	acctsDir := filepath.Join(home, "accounts")
+	cfg := config.Config{
+		HomeDir:             home,
+		AccountsDir:         acctsDir,
+		Transport:           "streamgenerate",
+		TransportPerAccount: map[string]string{"wc1": "webchannel"},
+		WaaProofURL:         "http://127.0.0.1:20136",
+		CookieOwner:         "auto",
+	}
+
+	var seenMode, seenURL, seenOwner string
+	var seenExternal bool
+	outPath, ac, err := stageAndPersistAccountImport(cfg, "wc1", "SAPISID=sap1; __Secure-1PSID=ps1", "cookie-export", "web", func(_ context.Context, client *gemini.AccountClient) error {
+		seenMode = client.TransportMode()
+		seenURL = client.WaaProofURL()
+		seenOwner = client.CookieOwner()
+		seenExternal = client.ExternalCookieOwner()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("stageAndPersistAccountImport failed: %v", err)
+	}
+	if seenMode != "webchannel" || seenURL != "http://127.0.0.1:20136" || seenOwner != "external" || !seenExternal {
+		t.Fatalf("unexpected transport propagation before bootstrap: mode=%q url=%q owner=%q ext=%v", seenMode, seenURL, seenOwner, seenExternal)
+	}
+	if ac.TransportMode() != "webchannel" {
+		t.Fatalf("expected account client transportMode=webchannel, got %q", ac.TransportMode())
+	}
+
+	saved, _, err := cookies.LoadAccountFile(outPath)
+	if err != nil {
+		t.Fatalf("LoadAccountFile: %v", err)
+	}
+	// Normal stageAndPersistAccountImport must NOT leak global/env overrides into CredentialFile on disk.
+	if saved.Transport != "" || saved.WaaProofURL != "" || saved.CookieOwner != "" {
+		t.Fatalf("expected disk CredentialFile transport fields to remain empty when not explicitly set per-account, got %+v", saved)
+	}
+}
+
+func TestImportBridge_SeedsFromMockBridgeAndPersists(t *testing.T) {
+	bridge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/cookies" || r.Method != http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"cookies": []map[string]any{
+				{"name": "SAPISID", "value": "sap_bridge_1", "domain": ".google.com", "path": "/"},
+				{"name": "__Secure-1PSID", "value": "psid_bridge_1", "domain": ".google.com", "path": "/"},
+				{"name": "__Secure-1PSIDTS", "value": "ts_bridge_1", "domain": ".google.com", "path": "/"},
+				{"name": "OSID", "value": "osid_bridge_1", "domain": "gemini.google.com", "path": "/"},
+			},
+		})
+	}))
+	defer bridge.Close()
+
+	home := t.TempDir()
+	acctsDir := filepath.Join(home, "accounts")
+
+	// 1. Missing URL fails clearly.
+	if _, _, err := stageAndPersistBridgeImport(config.Config{HomeDir: home, AccountsDir: acctsDir}, "b1", "", func(context.Context, *gemini.AccountClient) error {
+		return nil
+	}); err == nil || !strings.Contains(err.Error(), "missing WAA proof bridge URL") {
+		t.Fatalf("expected missing URL error, got %v", err)
+	}
+
+	// 2. Fallback to cfg.WaaProofURL succeeds and persists webchannel + external owner.
+	cfg := config.Config{
+		HomeDir:     home,
+		AccountsDir: acctsDir,
+		WaaProofURL: bridge.URL,
+	}
+	var bootMode, bootURL, bootOwner, bootCookies string
+	outPath, ac, err := stageAndPersistBridgeImport(cfg, "waa1", "", func(_ context.Context, client *gemini.AccountClient) error {
+		bootMode = client.TransportMode()
+		bootURL = client.WaaProofURL()
+		bootOwner = client.CookieOwner()
+		bootCookies = client.CookieHeader()
+		client.SetTokens("at_wc", "bl_wc", "fsid_wc")
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("stageAndPersistBridgeImport failed: %v", err)
+	}
+	if bootMode != "webchannel" || bootURL != bridge.URL || bootOwner != "external" {
+		t.Fatalf("unexpected bridge client options: mode=%q url=%q owner=%q", bootMode, bootURL, bootOwner)
+	}
+	if !strings.Contains(bootCookies, "SAPISID=sap_bridge_1") || !strings.Contains(bootCookies, "OSID=osid_bridge_1") {
+		t.Fatalf("expected seeded cookies in bootstrap, got %q", bootCookies)
+	}
+	if ac.TransportMode() != "webchannel" || !ac.ExternalCookieOwner() {
+		t.Fatalf("expected webchannel + external owner on returned client")
+	}
+
+	saved, _, err := cookies.LoadAccountFile(outPath)
+	if err != nil {
+		t.Fatalf("LoadAccountFile: %v", err)
+	}
+	if saved.Transport != "webchannel" || saved.WaaProofURL != bridge.URL || saved.CookieOwner != "external" {
+		t.Fatalf("unexpected saved credential file transport fields: %+v", saved)
+	}
+	if !strings.Contains(saved.Cookies, "SAPISID=sap_bridge_1") {
+		t.Fatalf("expected persisted seeded cookies, got %q", saved.Cookies)
 	}
 }

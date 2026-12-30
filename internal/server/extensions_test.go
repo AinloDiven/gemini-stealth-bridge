@@ -214,6 +214,16 @@ func TestActionStatusIconTemplateAndQueuedOrder(t *testing.T) {
 		t.Fatalf("unexpected web_search payload: %+v", p)
 	}
 
+	// WebChannel Google Search action uses ToolID="google", ToolTitle="Google Search",
+	// StatusTemplate="Searching the web" (no placeholder) and maps to web_search/searching.
+	if p := buildActionStatusPayload(&gemini.ActionStatus{
+		ToolID:         "google",
+		ToolTitle:      "Google Search",
+		StatusTemplate: "Searching the web",
+	}); p["source_type"] != "web_search" || p["phase"] != "searching" || p["provider"] != "google" || p["progress_detail"] != "Searching the web" || p["status_template"] != nil {
+		t.Fatalf("unexpected webchannel google search payload: %+v", p)
+	}
+
 	srv, acct := newTestHarness(false, true)
 	acct.Client = &mockUpstream{
 		streamFn: func(ctx context.Context, p string, opts gemini.StreamOptions, onFrame func(*gemini.LineParseResult) error) (*gemini.StreamResponse, error) {

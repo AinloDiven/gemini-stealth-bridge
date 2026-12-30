@@ -44,6 +44,30 @@ type UpstreamClient interface {
 	InvalidateAuth()
 }
 
+// TransportConfigurable is an optional interface implemented by *gemini.AccountClient
+// (and compatible test doubles) so the server can configure and inspect WebChannel
+// transport and external WAA cookie ownership without breaking existing UpstreamClient mocks.
+type TransportConfigurable interface {
+	SetTransportOptions(transportMode, waaProofURL, cookieOwner string)
+	TransportMode() string
+	WaaProofURL() string
+	CookieOwner() string
+	ExternalCookieOwner() bool
+}
+
+// FileTransportConfigurable is an optional interface implemented by *gemini.AccountClient
+// to persist explicit per-account transport fields to CredentialFile on disk without
+// leaking global runtime overrides onto accounts that did not set them.
+type FileTransportConfigurable interface {
+	SetFileTransportOptions(transportMode, waaProofURL, cookieOwner string)
+}
+
+// WaaProofTokenConfigurable is an optional interface implemented by *gemini.AccountClient
+// to configure an optional Bearer token for external proof bridge HTTP calls.
+type WaaProofTokenConfigurable interface {
+	SetWaaProofToken(token string)
+}
+
 // AccountState holds the server-side state and cached metadata for one Google account.
 type AccountState struct {
 	mu               sync.RWMutex
@@ -56,6 +80,13 @@ type AccountState struct {
 	ProfileID        string
 	AccountGroup     string
 	ProxyURL         string
+	Transport        string
+	WaaProofURL      string
+	CookieOwner      string
+	fileTransport    string
+	fileWaaProofURL  string
+	fileWaaProofTok  string
+	fileCookieOwner  string
 	Quarantined      bool
 	QuarantineReason string
 	Disabled         bool
@@ -542,14 +573,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && (p == "/health" || p == "/"):
 		accts := s.Accounts()
 		models := len(s.allModels())
+		effProofURL := strings.TrimRight(strings.TrimSpace(cfg.WaaProofURL), "/")
 		sendJSON(w, 200, map[string]any{
-			"status":    "ok",
-			"service":   "gemini-stealth-bridge",
-			"transport": "stealth-utls-h2",
-			"profile":   cfg.ImpersonateProfile,
-			"accounts":  len(accts),
-			"models":    models,
-			"upstream":  "gemini.google.com",
+			"status":      "ok",
+			"service":     "gemini-stealth-bridge",
+			"transport":   cfg.EffectiveTransport("", ""),
+			"wire":        "stealth-utls-h2",
+			"waaProofUrl": effProofURL,
+			"cookieOwner": cfg.EffectiveCookieOwner("", effProofURL),
+			"profile":     cfg.ImpersonateProfile,
+			"accounts":    len(accts),
+			"models":      models,
+			"upstream":    "gemini.google.com",
 		}, nil)
 		return
 
@@ -610,8 +645,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if _, ok := s.requireAuthScope(w, r); !ok {
 			return
 		}
+		effProofURL := strings.TrimRight(strings.TrimSpace(cfg.WaaProofURL), "/")
 		sendJSON(w, 200, map[string]any{
-			"transport":     "stealth-utls-h2",
+			"transport":     cfg.EffectiveTransport("", ""),
+			"wire":          "stealth-utls-h2",
+			"waaProofUrl":   effProofURL,
+			"cookieOwner":   cfg.EffectiveCookieOwner("", effProofURL),
 			"profile":       cfg.ImpersonateProfile,
 			"sessions":      s.Pool.Status(),
 			"cache_entries": s.sessionCacheLen(),
@@ -876,6 +915,8 @@ func accountPlanLocked(a *AccountState) string {
 
 func (s *Server) accountStatusMap(a *AccountState, now time.Time) map[string]any {
 	rpmCutoff := now.Add(-60 * time.Second)
+	cfg := s.cfgSnapshot()
+	transportMode, waaProofURL, cookieOwner, _ := s.accountTransportSnapshot(a, cfg)
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	mNames := make([]string, 0, len(a.Models))
@@ -937,9 +978,12 @@ func (s *Server) accountStatusMap(a *AccountState, now time.Time) map[string]any
 		"quarantineReason": a.QuarantineReason,
 		"disabled":         a.Disabled,
 		"accountGroup":     a.AccountGroup,
+		"transport":        transportMode,
+		"waaProofUrl":      waaProofURL,
+		"cookieOwner":      cookieOwner,
 		"importedFrom":     a.ImportedFrom,
 		"profileId":        a.ProfileID,
-		"proxyConfigured":  a.ProxyURL != "" || s.cfgSnapshot().ProxyURL != "",
+		"proxyConfigured":  a.ProxyURL != "" || cfg.ProxyURL != "",
 		"activeStreams":    a.activeStreams,
 		"recentRpm":        recentRPM,
 		"peakRpm":          a.peakRPM,
@@ -1168,10 +1212,14 @@ func quotaWindowInfo(quota []gemini.QuotaBucket, now time.Time) map[string]any {
 // ScheduleAccountTimers initializes staggered per-account rotation and model refresh deadlines.
 func (s *Server) ScheduleAccountTimers(now time.Time) {
 	accts := s.Accounts()
-	baseRotate := cookies.ClampRotateInterval(0, s.cfgSnapshot().RotateCookiesEvery)
+	cfg := s.cfgSnapshot()
+	baseRotate := cookies.ClampRotateInterval(0, cfg.RotateCookiesEvery)
 	for i, a := range accts {
+		external := s.isExternalCookieOwner(a, cfg)
 		a.mu.Lock()
-		if a.NextRotateAt.IsZero() {
+		if external {
+			a.NextRotateAt = time.Time{}
+		} else if a.NextRotateAt.IsZero() {
 			a.NextRotateAt = now.Add(jitterDuration(baseRotate/10, baseRotate/2) + time.Duration(i)*2500*time.Millisecond)
 		}
 		if a.NextModelRefAt.IsZero() {
@@ -1184,28 +1232,39 @@ func (s *Server) ScheduleAccountTimers(now time.Time) {
 
 func (s *Server) decollideRotationTimers() {
 	accts := s.Accounts()
-	for i := range accts {
-		accts[i].mu.RLock()
-		ti := accts[i].NextRotateAt
-		accts[i].mu.RUnlock()
-		if ti.IsZero() {
-			continue
-		}
-		for j := i + 1; j < len(accts); j++ {
-			accts[j].mu.Lock()
-			tj := accts[j].NextRotateAt
-			if tj.IsZero() {
-				accts[j].mu.Unlock()
+	const minSpacing = 2500 * time.Millisecond
+	for pass := 0; pass < len(accts); pass++ {
+		moved := false
+		for i := range accts {
+			accts[i].mu.RLock()
+			ti := accts[i].NextRotateAt
+			accts[i].mu.RUnlock()
+			if ti.IsZero() {
 				continue
 			}
-			diff := tj.Sub(ti)
-			if diff < 0 {
-				diff = -diff
+			for j := range accts {
+				if i == j {
+					continue
+				}
+				accts[j].mu.Lock()
+				tj := accts[j].NextRotateAt
+				if tj.IsZero() {
+					accts[j].mu.Unlock()
+					continue
+				}
+				diff := tj.Sub(ti)
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff < 2*time.Second && (tj.After(ti) || (tj.Equal(ti) && j > i)) {
+					accts[j].NextRotateAt = ti.Add(minSpacing)
+					moved = true
+				}
+				accts[j].mu.Unlock()
 			}
-			if diff < 2*time.Second {
-				accts[j].NextRotateAt = ti.Add(2500 * time.Millisecond)
-			}
-			accts[j].mu.Unlock()
+		}
+		if !moved {
+			break
 		}
 	}
 }
@@ -1276,70 +1335,78 @@ func (s *Server) RunSchedulerStep(ctx context.Context, now time.Time) {
 			}
 			a.mu.Unlock()
 		}
-		if cfg.RotateCookiesEvery > 0 && nextRot.IsZero() {
-			baseRotate := cookies.ClampRotateInterval(0, cfg.RotateCookiesEvery)
-			nextRot = now.Add(jitterDuration(baseRotate/10, baseRotate/2))
-			a.mu.Lock()
-			if a.NextRotateAt.IsZero() {
-				a.NextRotateAt = nextRot
-			} else {
-				nextRot = a.NextRotateAt
-			}
-			a.mu.Unlock()
-		}
-		if cfg.RotateCookiesEvery > 0 && !nextRot.IsZero() && !now.Before(nextRot) {
-			busy := false
-			if s.Pool != nil {
-				if sess := s.Pool.Existing(a.ID); sess != nil && sess.Busy() {
-					busy = true
-				}
-			}
-			if !busy {
-				c := s.clientFor(a)
-				rCtx, rCancel := context.WithTimeout(ctx, 15*time.Second)
-				res, err := c.RotateCookies(rCtx)
-				rCancel()
-				base := cookies.ClampRotateInterval(0, cfg.RotateCookiesEvery)
-				if res != nil && res.NextInterval > 0 {
-					base = cookies.ClampRotateInterval(res.NextInterval, cfg.RotateCookiesEvery)
-				}
-				if lastUsed.IsZero() || now.Sub(lastUsed) > 2*base {
-					base = cookies.ClampRotateInterval(base*2, cfg.RotateCookiesEvery)
-				}
-				nextTime := now.Add(base + randDuration(base/3))
+		if external := s.isExternalCookieOwner(a, cfg); external {
+			if !nextRot.IsZero() {
 				a.mu.Lock()
-				if res != nil && res.Status == 200 && res.Rotated {
-					a.RotatedAt = now
-					// A rotation that produced fresh cookies proves the session is
-					// still renewable, so an expiry verdict recorded earlier is stale.
-					if looksLikeAuthFailure(a.LastError) {
-						a.LastError = ""
-						a.LastFail = time.Time{}
-						a.Fails = 0
-					}
-					if a.ModelsError != nil && isModelsAuthError(a.ModelsError) {
-						a.ModelsError = nil
-					}
-				}
-				a.NextRotateAt = nextTime
+				a.NextRotateAt = time.Time{}
 				a.mu.Unlock()
-				// /RotateCookies rejecting the cookie chain means the session cannot
-				// be renewed at all: it is expired, or bound to a browser key gsb
-				// does not hold. Record it now so the account reports `expired`
-				// instead of dying silently hours later on the next request.
-				if res != nil && (res.Status == 401 || res.Status == 403) {
-					a.mu.Lock()
-					a.LastError = "session expired; run `gsb --login " + a.ID + "` to sign in again"
-					a.LastFail = now
-					a.mu.Unlock()
+			}
+		} else {
+			if cfg.RotateCookiesEvery > 0 && nextRot.IsZero() {
+				baseRotate := cookies.ClampRotateInterval(0, cfg.RotateCookiesEvery)
+				nextRot = now.Add(jitterDuration(baseRotate/10, baseRotate/2))
+				a.mu.Lock()
+				if a.NextRotateAt.IsZero() {
+					a.NextRotateAt = nextRot
+				} else {
+					nextRot = a.NextRotateAt
 				}
-				s.decollideRotationTimers()
-				if err != nil {
-					log.Printf("[cookies] %s rotate error: %v", a.ID, err)
-				} else if res != nil && res.Rotated {
-					log.Printf("[cookies] %s rotated session cookies (HTTP %d)", a.ID, res.Status)
-				} else if res != nil && (res.Status == 401 || res.Status == 403) {
-					log.Printf("[cookies] %s rotation rejected (HTTP %d): session cannot be renewed, re-login required", a.ID, res.Status)
+				a.mu.Unlock()
+			}
+			if cfg.RotateCookiesEvery > 0 && !nextRot.IsZero() && !now.Before(nextRot) {
+				busy := false
+				if s.Pool != nil {
+					if sess := s.Pool.Existing(a.ID); sess != nil && sess.Busy() {
+						busy = true
+					}
+				}
+				if !busy {
+					c := s.clientFor(a)
+					rCtx, rCancel := context.WithTimeout(ctx, 15*time.Second)
+					res, err := c.RotateCookies(rCtx)
+					rCancel()
+					base := cookies.ClampRotateInterval(0, cfg.RotateCookiesEvery)
+					if res != nil && res.NextInterval > 0 {
+						base = cookies.ClampRotateInterval(res.NextInterval, cfg.RotateCookiesEvery)
+					}
+					if lastUsed.IsZero() || now.Sub(lastUsed) > 2*base {
+						base = cookies.ClampRotateInterval(base*2, cfg.RotateCookiesEvery)
+					}
+					nextTime := now.Add(base + randDuration(base/3))
+					a.mu.Lock()
+					if res != nil && res.Status == 200 && res.Rotated {
+						a.RotatedAt = now
+						// A rotation that produced fresh cookies proves the session is
+						// still renewable, so an expiry verdict recorded earlier is stale.
+						if looksLikeAuthFailure(a.LastError) {
+							a.LastError = ""
+							a.LastFail = time.Time{}
+							a.Fails = 0
+						}
+						if a.ModelsError != nil && isModelsAuthError(a.ModelsError) {
+							a.ModelsError = nil
+						}
+					}
+					a.NextRotateAt = nextTime
+					a.mu.Unlock()
+					// /RotateCookies rejecting the cookie chain means the session cannot
+					// be renewed at all: it is expired, or bound to a browser key gsb
+					// does not hold. Record it now so the account reports `expired`
+					// instead of dying silently hours later on the next request.
+					if res != nil && (res.Status == 401 || res.Status == 403) {
+						a.mu.Lock()
+						a.LastError = "session expired; run `gsb --login " + a.ID + "` to sign in again"
+						a.LastFail = now
+						a.mu.Unlock()
+					}
+					s.decollideRotationTimers()
+					if err != nil {
+						log.Printf("[cookies] %s rotate error: %v", a.ID, err)
+					} else if res != nil && res.Rotated {
+						log.Printf("[cookies] %s rotated session cookies (HTTP %d)", a.ID, res.Status)
+					} else if res != nil && (res.Status == 401 || res.Status == 403) {
+						log.Printf("[cookies] %s rotation rejected (HTTP %d): session cannot be renewed, re-login required", a.ID, res.Status)
+					}
 				}
 			}
 		}
@@ -1653,6 +1720,8 @@ func sendChatError(w http.ResponseWriter, headersSent bool, err error) {
 		errType = "authentication_error"
 	case 400:
 		errType = "invalid_request_error"
+	case 501:
+		errType = "not_implemented_error"
 	}
 	if code == "" {
 		code = errType

@@ -859,6 +859,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 	errorReplyRetried := false
 	freshSocketNext := false
 	rebootstrapNext := false
+	refreshProofNext := false
 	serverMediaRounds := 0
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		curAttempt = attempt
@@ -885,6 +886,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 			servedID, servedLabel string
 			identityConflict      bool
 			mediaToolUsed         bool
+			failureReply          bool
 			lastImages            []gemini.GeneratedImage
 			lastVideos            []gemini.GeneratedVideo
 			lastCID, lastRID      string
@@ -906,11 +908,13 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 		}
 		c := s.clientFor(account)
 		opts.FreshSocket = freshSocketNext
+		opts.RefreshProof = refreshProofNext
 		if rebootstrapNext {
 			_ = c.Bootstrap(ctx)
 		}
 		freshSocketNext = false
 		rebootstrapNext = false
+		refreshProofNext = false
 
 		uploadStartedAt := time.Now()
 		files, uploadErr := s.uploadAttachments(ctx, account.ID, c, attachmentParts)
@@ -936,6 +940,9 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 					markPhase(&firstUpstreamFrameMs)
 				}
 				attemptStateMu.Lock()
+				if update.FailureReply {
+					failureReply = true
+				}
 				if update.MediaToolActive {
 					mediaToolUsed = true
 				}
@@ -1148,6 +1155,9 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 			toolsRaw,
 			toolChoiceRaw,
 		)
+		if runCheck == nil && failureReply {
+			runCheck = transport.NewUpstreamError("upstream returned a failure reply (inner[31])", 502, "upstream_error_reply", nil, nil)
+		}
 
 		if runCheck != nil {
 			var ue *transport.UpstreamError
@@ -1169,7 +1179,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 				if !stallTracker.poisoned {
 					s.refreshQuotaAsync(account, c)
 				}
-			} else if errCode != "session_busy" && errCode != "client_cancelled" && errCode != "upstream_error_reply" && errCode != "tool_call_error" && errCode != "model_label_mismatch" {
+			} else if errCode != "session_busy" && errCode != "client_cancelled" && errCode != "upstream_error_reply" && errCode != "tool_call_error" && errCode != "model_label_mismatch" && errCode != "unsupported_webchannel_attachments" && errCode != "unsupported_webchannel_media" {
 				s.markAccountFailure(account, runCheck.Error())
 				if errCode != "empty_upstream_response" {
 					s.refreshQuotaAsync(account, c)
@@ -1222,12 +1232,29 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 			canRetryMore := attempt+1 < maxAttempts && upstreamCalls < maxUpstream &&
 				(retryDeadline.IsZero() || time.Now().Before(retryDeadline)) &&
 				(!responseCommitted() || inStreamRetryable) && ctx.Err() == nil &&
-				errCode != "account_banned"
+				errCode != "account_banned" && errCode != "unsupported_webchannel_media"
+			if canRetryMore {
+				if errCode == "unsupported_webchannel_attachments" {
+					if scope.AccountID == "" {
+						if nextAcct, nextModel := s.pickFallbackAccountForAttachments(accts, triedAccounts, originGroup, requested, hasher, true); nextAcct != nil && nextModel != nil {
+							lastRetryReason = errCode
+							triedAccounts[nextAcct.ID] = true
+							assignAccount(nextAcct, nextModel)
+							opts.Metadata = nil
+							opts.Files = nil
+							curPrompt = fullPrompt
+							attachmentParts = fullAttachmentParts
+							continue
+						}
+					}
+					canRetryMore = false
+				}
+			}
 			if canRetryMore {
 				if errCode == "session_busy" {
 					lastRetryReason = "session_busy"
 					if scope.AccountID == "" {
-						if nextAcct, nextModel := s.pickFallbackAccount(accts, triedAccounts, originGroup, requested, hasher); nextAcct != nil && nextModel != nil {
+						if nextAcct, nextModel := s.pickFallbackAccountForAttachments(accts, triedAccounts, originGroup, requested, hasher, len(fullAttachmentParts) > 0); nextAcct != nil && nextModel != nil {
 							triedAccounts[nextAcct.ID] = true
 							assignAccount(nextAcct, nextModel)
 							opts.Metadata = nil
@@ -1256,7 +1283,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 					// Switching accounts is a pool-only operation and can only happen
 					// before any response bytes commit the current attempt.
 					if scope.AccountID == "" {
-						if nextAcct, nextModel := s.pickFallbackAccount(accts, triedAccounts, originGroup, requested, hasher); nextAcct != nil && nextModel != nil {
+						if nextAcct, nextModel := s.pickFallbackAccountForAttachments(accts, triedAccounts, originGroup, requested, hasher, len(fullAttachmentParts) > 0); nextAcct != nil && nextModel != nil {
 							triedAccounts[nextAcct.ID] = true
 							assignAccount(nextAcct, nextModel)
 							opts.Metadata = nil
@@ -1272,7 +1299,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 					c.InvalidateAuth()
 					switched := false
 					if scope.AccountID == "" {
-						if nextAcct, nextModel := s.pickFallbackAccount(accts, triedAccounts, originGroup, requested, hasher); nextAcct != nil && nextModel != nil {
+						if nextAcct, nextModel := s.pickFallbackAccountForAttachments(accts, triedAccounts, originGroup, requested, hasher, len(fullAttachmentParts) > 0); nextAcct != nil && nextModel != nil {
 							triedAccounts[nextAcct.ID] = true
 							assignAccount(nextAcct, nextModel)
 							opts.Metadata = nil
@@ -1294,7 +1321,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 					lastRetryReason = errCode
 					if !stallTracker.poisoned {
 						if scope.AccountID == "" {
-							if nextAcct, nextModel := s.pickFallbackAccount(accts, triedAccounts, originGroup, requested, hasher); nextAcct != nil && nextModel != nil {
+							if nextAcct, nextModel := s.pickFallbackAccountForAttachments(accts, triedAccounts, originGroup, requested, hasher, len(fullAttachmentParts) > 0); nextAcct != nil && nextModel != nil {
 								triedAccounts[nextAcct.ID] = true
 								assignAccount(nextAcct, nextModel)
 								opts.Metadata = nil
@@ -1321,7 +1348,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 					// Prefer another eligible account; a pinned request stays pinned.
 					lastRetryReason = errCode
 					if scope.AccountID == "" {
-						if nextAcct, nextModel := s.pickFallbackAccount(accts, triedAccounts, originGroup, requested, hasher); nextAcct != nil && nextModel != nil {
+						if nextAcct, nextModel := s.pickFallbackAccountForAttachments(accts, triedAccounts, originGroup, requested, hasher, len(fullAttachmentParts) > 0); nextAcct != nil && nextModel != nil {
 							triedAccounts[nextAcct.ID] = true
 							assignAccount(nextAcct, nextModel)
 							opts.Metadata = nil
@@ -1344,8 +1371,11 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 				if errCode == "model_identity_unknown" || errCode == "model_identity_conflict" ||
 					errCode == "model_label_mismatch" {
 					lastRetryReason = errCode
+					if errCode == "model_identity_unknown" {
+						refreshProofNext = true
+					}
 					if scope.AccountID == "" {
-						if nextAcct, nextModel := s.pickFallbackAccount(accts, triedAccounts, originGroup, requested, hasher); nextAcct != nil && nextModel != nil {
+						if nextAcct, nextModel := s.pickFallbackAccountForAttachments(accts, triedAccounts, originGroup, requested, hasher, len(fullAttachmentParts) > 0); nextAcct != nil && nextModel != nil {
 							triedAccounts[nextAcct.ID] = true
 							assignAccount(nextAcct, nextModel)
 							opts.Metadata = nil
@@ -1355,11 +1385,22 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 							continue
 						}
 					}
+					if errCode == "model_identity_unknown" && s.accountTransportMode(account, cfg) == "webchannel" {
+						freshSocketNext = true
+						rebootstrapNext = true
+						if !keepBoundThread {
+							opts.Metadata = nil
+						}
+						opts.Files = nil
+						curPrompt = fullPrompt
+						attachmentParts = fullAttachmentParts
+						continue
+					}
 				}
 				if errCode == "account_disabled" {
 					lastRetryReason = errCode
 					if scope.AccountID == "" {
-						if nextAcct, nextModel := s.pickFallbackAccount(accts, triedAccounts, originGroup, requested, hasher); nextAcct != nil && nextModel != nil {
+						if nextAcct, nextModel := s.pickFallbackAccountForAttachments(accts, triedAccounts, originGroup, requested, hasher, len(fullAttachmentParts) > 0); nextAcct != nil && nextModel != nil {
 							triedAccounts[nextAcct.ID] = true
 							assignAccount(nextAcct, nextModel)
 							opts.Metadata = nil
@@ -1379,7 +1420,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 					errCode == "tool_call_error" {
 					lastRetryReason = errCode
 					if errCode != "tool_call_error" && scope.AccountID == "" {
-						if nextAcct, nextModel := s.pickFallbackAccount(accts, triedAccounts, originGroup, requested, hasher); nextAcct != nil && nextModel != nil {
+						if nextAcct, nextModel := s.pickFallbackAccountForAttachments(accts, triedAccounts, originGroup, requested, hasher, len(fullAttachmentParts) > 0); nextAcct != nil && nextModel != nil {
 							triedAccounts[nextAcct.ID] = true
 							assignAccount(nextAcct, nextModel)
 							opts.Metadata = nil
@@ -1409,6 +1450,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 						errorReplyRetried = true
 						freshSocketNext = true
 						rebootstrapNext = true
+						refreshProofNext = true
 						if !keepBoundThread {
 							opts.Metadata = nil
 						}
@@ -1438,6 +1480,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 				}
 				if errCode == "empty_upstream_response" {
 					lastRetryReason = errCode
+					refreshProofNext = true
 					wasCachedContinuation := len(opts.Metadata) > 0
 					if !keepBoundThread {
 						opts.Metadata = nil
@@ -1445,7 +1488,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 					opts.Files = nil
 					switched := false
 					if !wasCachedContinuation && scope.AccountID == "" {
-						if nextAcct, nextModel := s.pickFallbackAccount(accts, triedAccounts, originGroup, requested, hasher); nextAcct != nil && nextModel != nil {
+						if nextAcct, nextModel := s.pickFallbackAccountForAttachments(accts, triedAccounts, originGroup, requested, hasher, len(fullAttachmentParts) > 0); nextAcct != nil && nextModel != nil {
 							triedAccounts[nextAcct.ID] = true
 							assignAccount(nextAcct, nextModel)
 							switched = true
@@ -1528,7 +1571,23 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 		}
 		if hasServerSideMediaCalls(calls) && serverMediaRounds < 2 {
 			mediaStart := time.Now()
-			promptAdd, clientCalls, _ := s.executeServerSideMediaCalls(ctx, accts, scope, account, model, calls)
+			promptAdd, clientCalls, mediaErr := s.executeServerSideMediaCalls(ctx, accts, scope, account, model, calls)
+			if mediaErr != nil {
+				stopGrace()
+				stopKeepalive()
+				streamMu.Lock()
+				sent := headersSent
+				setGSBHeaders(w, sent, account.ID, mid, curAttempt, lastUpstreamStatus, lastRetryReason)
+				streamMu.Unlock()
+				if ctx.Err() == nil {
+					if sent {
+						emitSSE("error", map[string]any{"code": "unsupported_webchannel_media", "message": mediaErr.Error(), "param": nil})
+					} else {
+						sendChatError(w, false, mediaErr)
+					}
+				}
+				return
+			}
 			if !retryDeadline.IsZero() {
 				retryDeadline = retryDeadline.Add(time.Since(mediaStart))
 			}

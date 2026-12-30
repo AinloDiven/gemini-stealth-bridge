@@ -12,6 +12,7 @@ type ModelInfo struct {
 	ModelName     string   `json:"modelName"`
 	DisplayName   string   `json:"displayName"`
 	Aliases       []string `json:"aliases,omitempty"`
+	AltModelIDs   []string `json:"altModelIds,omitempty"`
 	Description   string   `json:"description,omitempty"`
 	Capacity      int      `json:"capacity"`
 	CapacityField int      `json:"capacityField"`
@@ -430,6 +431,12 @@ func MatchesModel(m ModelInfo, wanted string) bool {
 			return true
 		}
 	}
+	if strings.EqualFold(m.ModelName, "gemini-neon") && strings.EqualFold(w, "gemini-4-neon") {
+		return true
+	}
+	if strings.EqualFold(m.ModelName, "gemini-4-neon") && strings.EqualFold(w, "gemini-neon") {
+		return true
+	}
 	return false
 }
 
@@ -522,13 +529,38 @@ func labelMatches(served string, names []string) bool {
 	return false
 }
 
+func matchesModelID(m ModelInfo, id string) bool {
+	if id == "" {
+		return false
+	}
+	if m.ModelID != "" && strings.EqualFold(id, m.ModelID) {
+		return true
+	}
+	for _, alt := range m.AltModelIDs {
+		if alt != "" && strings.EqualFold(id, alt) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasModelID(m ModelInfo) bool {
+	if m.ModelID != "" {
+		return true
+	}
+	for _, alt := range m.AltModelIDs {
+		if alt != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // IsMatchingServedModel checks whether the upstream frame's answeredModelId /
 // answeredModelLabel matches the requested ModelInfo (preventing silent downgrades).
 func IsMatchingServedModel(m ModelInfo, servedID, servedLabel string) bool {
-	if servedID != "" && m.ModelID != "" {
-		if strings.EqualFold(servedID, m.ModelID) {
-			return true
-		}
+	if servedID != "" && matchesModelID(m, servedID) {
+		return true
 	}
 	if servedLabel != "" {
 		s := normalizeServedLabel(servedLabel)
@@ -536,7 +568,7 @@ func IsMatchingServedModel(m ModelInfo, servedID, servedLabel string) bool {
 		if labelMatches(s, names) {
 			return true
 		}
-		if servedID == "" || m.ModelID == "" {
+		if servedID == "" || !hasModelID(m) {
 			sv := stripVersionTokens(stripThinkingSuffix(s))
 			for _, name := range names {
 				if sv != "" && sv == stripVersionTokens(stripThinkingSuffix(name)) {
@@ -574,7 +606,7 @@ func ServedLabelMismatch(m ModelInfo, servedID, servedLabel string) bool {
 	if servedLabel == "" || isRouterTier(m) {
 		return false
 	}
-	if servedID != "" && m.ModelID != "" && !strings.EqualFold(servedID, m.ModelID) {
+	if servedID != "" && hasModelID(m) && !matchesModelID(m, servedID) {
 		// A different backend id is a substitution, not a relabel; the
 		// downgrade check already covers it.
 		return false
@@ -757,4 +789,66 @@ func ThinkingLevelFor(rawEffort any, modelName, defaultEffort string) int {
 		}
 	}
 	return defLvl
+}
+
+// WebChannelFallbackModels returns the static WebChannel model catalog derived
+// from verified processSession captures when live otAQ7b discovery is
+// unavailable (for example when SNlM0e is absent in webchannel mode).
+func WebChannelFallbackModels() []ModelInfo {
+	levels := []string{"low", "medium", "high"}
+	return []ModelInfo{
+		{
+			ModelID:             "8c46e95b1a07cecc",
+			ModelName:           "gemini-auto",
+			DisplayName:         "Auto",
+			Aliases:             []string{"gemini-adapts-to-your-needs"},
+			Description:         "Adapts to your needs",
+			Capacity:            2,
+			CapacityField:       12,
+			ModelNumber:         6,
+			ThinkingLevels:      []string{"low"},
+			ThinkingLabels:      []string{"Low"},
+			ThinkingPolicyKnown: true,
+		},
+		{
+			ModelID:             "56fdd199312815e2",
+			ModelName:           "gemini-helium",
+			DisplayName:         "Everyday help",
+			Aliases:             []string{"gemini-everyday-help", "gemini-4-hydrogen", "gemini-hydrogen"},
+			Description:         "Helium",
+			Capacity:            2,
+			CapacityField:       12,
+			ModelNumber:         1,
+			ThinkingLevels:      levels,
+			ThinkingLabels:      []string{"Low", "Medium", "High"},
+			ThinkingPolicyKnown: true,
+		},
+		{
+			ModelID:             "e6fa609c3fa255c0",
+			ModelName:           "gemini-neon",
+			DisplayName:         "Deeper analysis",
+			Aliases:             []string{"gemini-4-neon", "gemini-4-argon", "gemini-deeper-analysis", "gemini-3.1-pro", "gemini-pro"},
+			AltModelIDs:         []string{"95a4c0abcba24364"},
+			Description:         "Neon",
+			Capacity:            2,
+			CapacityField:       12,
+			ModelNumber:         3,
+			ThinkingLevels:      levels,
+			ThinkingLabels:      []string{"Low", "Medium", "High"},
+			ThinkingPolicyKnown: true,
+		},
+		{
+			ModelID:             "95a4c0abcba24364",
+			ModelName:           "gemini-carbon",
+			DisplayName:         "Code & complex work",
+			Aliases:             []string{"gemini-4-carbon", "gemini-argon", "gemini-4-argon"},
+			Description:         "Carbon",
+			Capacity:            2,
+			CapacityField:       12,
+			ModelNumber:         2,
+			ThinkingLevels:      levels,
+			ThinkingLabels:      []string{"Low", "Medium", "High"},
+			ThinkingPolicyKnown: true,
+		},
+	}
 }

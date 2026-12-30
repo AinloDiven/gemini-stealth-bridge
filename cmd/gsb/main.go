@@ -14,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -28,6 +29,7 @@ import (
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/config"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/cookies"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/gemini"
+	"github.com/azrinaldi/gemini-stealth-bridge/internal/proof"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/server"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/transport"
 )
@@ -61,6 +63,9 @@ func main() {
 		importCookie     = flag.String("import-cookie", "", "Import raw Cookie header or Cookie-Editor JSON from --cookie-value, --cookie-file, or stdin into accounts/<name>.json")
 		cookieValue      = flag.String("cookie-value", "", "Raw Cookie header or JSON string for --import-cookie")
 		cookieFile       = flag.String("cookie-file", "", "Path to file containing raw Cookie header or Cookie-Editor JSON array for --import-cookie")
+		importBridge     = flag.String("import-bridge", "", "Import an external WAA proof-bridge-backed WebChannel account into accounts/<name>.json")
+		waaProofURL      = flag.String("waa-proof-url", "", "External WAA proof bridge URL for --import-bridge (falls back to BRIDGE_WAA_PROOF_URL)")
+		waaProofToken    = flag.String("waa-proof-token", "", "Optional Bearer token for --import-bridge (falls back to BRIDGE_WAA_PROOF_TOKEN)")
 		probeOnce        = flag.Bool("probe", false, "Bootstrap all configured accounts, verify models & quota, and exit")
 		rotateOnce       = flag.Bool("rotate", false, "Run dual-path cookie rotation on all configured accounts and exit")
 		showVersion      = flag.Bool("version", false, "Print build version and exit")
@@ -178,6 +183,12 @@ func main() {
 		}
 		return
 	}
+	if *importBridge != "" {
+		if err := runImportBridge(cfg, *importBridge, *waaProofURL, *waaProofToken); err != nil {
+			log.Fatalf("[import-bridge] failed: %v", err)
+		}
+		return
+	}
 
 	lock, lockErr := config.AcquireLock(cfg.HomeDir)
 	if lockErr != nil && !*probeOnce {
@@ -259,7 +270,14 @@ func main() {
 			log.Printf("  WARNING:   binding to non-loopback host %s with default BRIDGE_API_KEY=public; set BRIDGE_API_KEY or BRIDGE_ACCOUNT_TOKENS", cfg.Host)
 		}
 		log.Printf("gemini-stealth-bridge (gsb) listening on http://%s", addr)
-		log.Printf("  transport: browserless Chrome uTLS + HTTP/2 (%s)", cfg.ImpersonateProfile)
+		effTransport := cfg.EffectiveTransport("", "")
+		effProofURL := strings.TrimRight(strings.TrimSpace(cfg.WaaProofURL), "/")
+		effOwner := cfg.EffectiveCookieOwner("", effProofURL)
+		if effProofURL != "" {
+			log.Printf("  transport: %s (tls=%s, waa_proof=%s, cookie_owner=%s)", effTransport, cfg.ImpersonateProfile, effProofURL, effOwner)
+		} else {
+			log.Printf("  transport: %s (tls=%s, cookie_owner=%s)", effTransport, cfg.ImpersonateProfile, effOwner)
+		}
 		log.Printf("  data:      %s (%d account(s) loaded)", cfg.HomeDir, loaded)
 		log.Printf("  models:    http://%s/v1/models", addr)
 		if cfg.WebUI {
@@ -297,9 +315,36 @@ func stageAndPersistAccountImport(
 	outPath := filepath.Join(cfg.AccountsDir, acctName+".json")
 	srv := server.New(cfg)
 	ac := gemini.NewAccountClient(acctName, hdr, "", srv.Pool, srv.Rotator)
-	if prev, _, loadErr := cookies.LoadAccountFile(outPath); loadErr == nil && prev != nil && prev.AuthUser > 0 {
-		ac.SetAuthUser(prev.AuthUser)
+	acctGroup := cfg.AccountGroups[acctName]
+	proxyURL := cfg.EgressPerAccount[acctName]
+	var prevTransport, prevProofURL, prevProofToken, prevOwner string
+	if prev, _, loadErr := cookies.LoadAccountFile(outPath); loadErr == nil && prev != nil {
+		if prev.AuthUser > 0 {
+			ac.SetAuthUser(prev.AuthUser)
+		}
+		if acctGroup == "" {
+			acctGroup = prev.AccountGroup
+		}
+		if proxyURL == "" {
+			proxyURL = prev.ProxyURL
+		}
+		prevTransport = prev.Transport
+		prevProofURL = prev.WaaProofURL
+		prevProofToken = prev.WaaProofToken
+		prevOwner = prev.CookieOwner
 	}
+	effTransport := cfg.EffectiveTransport(acctName, prevTransport)
+	effProofURL := cfg.EffectiveWaaProofURL(acctName, prevProofURL)
+	effProofToken := cfg.EffectiveWaaProofToken(acctName, prevProofToken)
+	effOwner := cfg.EffectiveCookieOwner(prevOwner, effProofURL)
+	ac.SetRuntimeOptions(cfg.Locale, cfg.BLOverride, cfg.ProtocolMode, acctGroup, proxyURL)
+	if prevTransport != "" || prevProofURL != "" || prevOwner != "" {
+		if ftc, ok := any(ac).(server.FileTransportConfigurable); ok {
+			ftc.SetFileTransportOptions(prevTransport, prevProofURL, prevOwner)
+		}
+	}
+	ac.SetWaaProofToken(effProofToken)
+	ac.SetTransportOptions(effTransport, effProofURL, effOwner)
 	ac.SetProvenance(cookieDB, profileHint)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -308,6 +353,76 @@ func stageAndPersistAccountImport(
 	}
 	ac.SaveToFile(outPath)
 	return outPath, ac, nil
+}
+
+func stageAndPersistBridgeImport(
+	cfg config.Config,
+	acctName, explicitProofURL string,
+	bootstrapFn func(context.Context, *gemini.AccountClient) error,
+) (string, *gemini.AccountClient, error) {
+	if !reSafeAccountName.MatchString(acctName) {
+		return "", nil, fmt.Errorf("invalid account name %q (use 1-64 chars of A-Z a-z 0-9 . _ -)", acctName)
+	}
+	proofURL := strings.TrimRight(strings.TrimSpace(explicitProofURL), "/")
+	if proofURL == "" {
+		proofURL = strings.TrimRight(cfg.EffectiveWaaProofURL(acctName, ""), "/")
+	}
+	if proofURL == "" {
+		return "", nil, fmt.Errorf("missing WAA proof bridge URL; pass --waa-proof-url or set BRIDGE_WAA_PROOF_URL")
+	}
+	u, err := url.Parse(proofURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", nil, fmt.Errorf("invalid WAA proof bridge URL %q (expected http or https URL)", proofURL)
+	}
+	effProofToken := cfg.EffectiveWaaProofToken(acctName, "")
+	seedCtx, seedCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	_, hdr, seedErr := proof.NewClientWithToken(proofURL, effProofToken).Cookies(seedCtx)
+	seedCancel()
+	if seedErr != nil {
+		return "", nil, fmt.Errorf("seed cookies from proof bridge %s: %w", proofURL, seedErr)
+	}
+	if cookies.ExtractSAPISID(hdr) == "" {
+		return "", nil, fmt.Errorf("proof bridge %s returned cookies without SAPISID", proofURL)
+	}
+
+	bridgeCfg := cfg.Clone()
+	if bridgeCfg.TransportPerAccount == nil {
+		bridgeCfg.TransportPerAccount = make(map[string]string)
+	}
+	bridgeCfg.TransportPerAccount[acctName] = "webchannel"
+	if bridgeCfg.WaaProofURLs == nil {
+		bridgeCfg.WaaProofURLs = make(map[string]string)
+	}
+	bridgeCfg.WaaProofURLs[acctName] = proofURL
+	bridgeCfg.CookieOwner = "external"
+
+	return stageAndPersistAccountImport(bridgeCfg, acctName, hdr, "waa-bridge", proofURL, func(ctx context.Context, ac *gemini.AccountClient) error {
+		if ftc, ok := any(ac).(server.FileTransportConfigurable); ok {
+			ftc.SetFileTransportOptions("webchannel", proofURL, "external")
+		} else {
+			ac.SetTransportOptions("webchannel", proofURL, "external")
+		}
+		return bootstrapFn(ctx, ac)
+	})
+}
+
+func runImportBridge(cfg config.Config, acctName, explicitProofURL, explicitProofToken string) error {
+	if tok := strings.TrimSpace(explicitProofToken); tok != "" {
+		cfg = cfg.Clone()
+		if cfg.WaaProofTokens == nil {
+			cfg.WaaProofTokens = make(map[string]string)
+		}
+		cfg.WaaProofTokens[acctName] = tok
+	}
+	outPath, ac, err := stageAndPersistBridgeImport(cfg, acctName, explicitProofURL, func(ctx context.Context, ac *gemini.AccountClient) error {
+		return ac.Bootstrap(ctx)
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Imported WebChannel bridge account %q (%s) -> %s\n", acctName, ac.Email(), outPath)
+	printStandaloneConnectionInfo(cfg, acctName)
+	return nil
 }
 
 func runImportChrome(cfg config.Config, acctName, explicitDB string) error {

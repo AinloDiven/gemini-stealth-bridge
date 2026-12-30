@@ -57,6 +57,10 @@ type CredentialFile struct {
 	Disabled         bool              `json:"disabled,omitempty"`
 	AccountGroup     string            `json:"accountGroup,omitempty"`
 	ProxyURL         string            `json:"proxyUrl,omitempty"`
+	Transport        string            `json:"transport,omitempty"`
+	WaaProofURL      string            `json:"waaProofUrl,omitempty"`
+	WaaProofToken    string            `json:"waaProofToken,omitempty"`
+	CookieOwner      string            `json:"cookieOwner,omitempty"`
 	Surfaces         map[string]string `json:"surfaces,omitempty"`
 }
 
@@ -112,6 +116,34 @@ func CanonicalHeader(m map[string]string) string {
 		}
 	}
 	return strings.Join(parts, "; ")
+}
+
+// DomainCookieEntry represents a structured cookie record (for example from an
+// external proof bridge or browser export) without coupling cookies to proof.
+type DomainCookieEntry struct {
+	Name   string
+	Value  string
+	Domain string
+	Path   string
+}
+
+// CanonicalHeaderFromDomainCookies selects the best Google-domain essential
+// cookies from entries and formats them in canonical EssentialNames order.
+func CanonicalHeaderFromDomainCookies(entries []DomainCookieEntry) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	list := make([]domainCookie, 0, len(entries))
+	for _, e := range entries {
+		list = append(list, domainCookie{
+			Name:   e.Name,
+			Value:  e.Value,
+			Domain: e.Domain,
+			Path:   e.Path,
+		})
+	}
+	_, hdr := selectBestDomainCookieMap(list)
+	return hdr
 }
 
 // ExtractSAPISID returns the SAPISID value from a Cookie header string.
@@ -665,6 +697,15 @@ func SaveCredentialFile(path string, cred CredentialFile) (int64, error) {
 		}
 		if cred.ProxyURL == "" {
 			cred.ProxyURL = prev.ProxyURL
+		}
+		if cred.Transport == "" {
+			cred.Transport = prev.Transport
+		}
+		if cred.WaaProofURL == "" {
+			cred.WaaProofURL = prev.WaaProofURL
+		}
+		if cred.CookieOwner == "" {
+			cred.CookieOwner = prev.CookieOwner
 		}
 		if len(prev.Surfaces) > 0 {
 			if cred.Surfaces == nil {

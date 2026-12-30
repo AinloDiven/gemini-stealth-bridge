@@ -123,3 +123,32 @@ func TestBareAliasStillMatchesVersionedID(t *testing.T) {
 		t.Error("MatchesModel(gemini-argon) = true: argon is not a name in this catalogue")
 	}
 }
+
+func TestEnsureLiveNeonAliasesCoversHeliumAndLegacyPro(t *testing.T) {
+	models := []ModelInfo{
+		{ModelID: "m_helium", ModelName: "gemini-helium", DisplayName: "Fast"},
+		{ModelID: "m_neon", ModelName: "gemini-neon", DisplayName: "Deeper analysis"},
+	}
+	ensureLiveNeonAliases(models)
+
+	if !MatchesModel(models[0], "gemini-4-hydrogen") || !MatchesModel(models[0], "gemini-hydrogen") {
+		t.Fatalf("expected gemini-helium to alias gemini-4-hydrogen/gemini-hydrogen, got aliases=%v", models[0].Aliases)
+	}
+	if !MatchesModel(models[1], "gemini-4-neon") || !MatchesModel(models[1], "gemini-4-argon") || !MatchesModel(models[1], "gemini-3.1-pro") {
+		t.Fatalf("expected gemini-neon to alias gemini-4-neon/gemini-4-argon/gemini-3.1-pro, got aliases=%v", models[1].Aliases)
+	}
+
+	// When carbon is present, legacy gemini-3.1-pro attaches to carbon rather than neon.
+	modelsWithCarbon := []ModelInfo{
+		{ModelID: "m_helium", ModelName: "gemini-helium", DisplayName: "Fast"},
+		{ModelID: "m_neon", ModelName: "gemini-neon", DisplayName: "Deeper analysis"},
+		{ModelID: "m_carbon", ModelName: "gemini-4-carbon", DisplayName: "Most complex work"},
+	}
+	ensureLiveNeonAliases(modelsWithCarbon)
+	if !MatchesModel(modelsWithCarbon[2], "gemini-3.1-pro") {
+		t.Fatalf("expected gemini-4-carbon to alias gemini-3.1-pro, got aliases=%v", modelsWithCarbon[2].Aliases)
+	}
+	if MatchesModel(modelsWithCarbon[1], "gemini-3.1-pro") {
+		t.Fatalf("did not expect gemini-neon to alias gemini-3.1-pro when carbon exists, got aliases=%v", modelsWithCarbon[1].Aliases)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/config"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/cookies"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/gemini"
+	"github.com/azrinaldi/gemini-stealth-bridge/internal/proof"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/prompt"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/toolbridge"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/transport"
@@ -124,13 +125,66 @@ func (s *Server) loadCredentialsLocked() int {
 		if dbPath := cookies.FindChromeCookieDB(cfg.CookieDB); dbPath != "" {
 			if hdr, err := cookies.ReadChromeCookies(dbPath); err == nil && cookies.ExtractSAPISID(hdr) != "" {
 				ac := gemini.NewAccountClient("chrome-live", hdr, "", s.Pool, s.Rotator)
+				acctGroup := cfg.AccountGroups["chrome-live"]
+				proxyURL := cfg.EgressPerAccount["chrome-live"]
+				effTransport := cfg.EffectiveTransport("chrome-live", "")
+				effProofURL := cfg.EffectiveWaaProofURL("chrome-live", "")
+				effProofTok := cfg.EffectiveWaaProofToken("chrome-live", "")
+				effOwner := cfg.EffectiveCookieOwner("", effProofURL)
+				ac.SetRuntimeOptions(cfg.Locale, cfg.BLOverride, cfg.ProtocolMode, acctGroup, proxyURL)
+				ac.SetWaaProofToken(effProofTok)
+				ac.SetTransportOptions(effTransport, effProofURL, effOwner)
 				rawList = append(rawList, &AccountState{
-					ID:     "chrome-live",
-					Email:  "chrome-profile",
-					Client: ac,
+					ID:           "chrome-live",
+					Email:        "chrome-profile",
+					AccountGroup: acctGroup,
+					ProxyURL:     proxyURL,
+					Transport:    effTransport,
+					WaaProofURL:  effProofURL,
+					CookieOwner:  effOwner,
+					subStrikes:   make(map[string]int),
+					Client:       ac,
 				})
 			}
 		}
+	}
+
+	if len(rawList) == 0 && strings.TrimSpace(cfg.WaaProofURL) != "" {
+		effProofURL := cfg.EffectiveWaaProofURL("waa-bridge", cfg.WaaProofURL)
+		effProofTok := cfg.EffectiveWaaProofToken("waa-bridge", "")
+		effTransport := cfg.EffectiveTransport("waa-bridge", "webchannel")
+		effOwner := cfg.EffectiveCookieOwner("external", effProofURL)
+		acctGroup := cfg.AccountGroups["waa-bridge"]
+		proxyURL := cfg.EgressPerAccount["waa-bridge"]
+
+		var seedHdr string
+		seedCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, hdr, seedErr := proof.NewClientWithToken(effProofURL, effProofTok).Cookies(seedCtx)
+		cancel()
+		if seedErr != nil {
+			log.Printf("[accounts] waa-bridge initial cookie seed from %s deferred: %v", effProofURL, seedErr)
+		} else {
+			seedHdr = hdr
+		}
+
+		ac := gemini.NewAccountClient("waa-bridge", seedHdr, "", s.Pool, s.Rotator)
+		ac.SetRuntimeOptions(cfg.Locale, cfg.BLOverride, cfg.ProtocolMode, acctGroup, proxyURL)
+		ac.SetWaaProofToken(effProofTok)
+		ac.SetTransportOptions(effTransport, effProofURL, effOwner)
+		rawList = append(rawList, &AccountState{
+			ID:              "waa-bridge",
+			Email:           "waa-bridge",
+			AccountGroup:    acctGroup,
+			ProxyURL:        proxyURL,
+			Transport:       effTransport,
+			WaaProofURL:     effProofURL,
+			CookieOwner:     effOwner,
+			fileTransport:   "webchannel",
+			fileWaaProofURL: effProofURL,
+			fileCookieOwner: "external",
+			subStrikes:      make(map[string]int),
+			Client:          ac,
+		})
 	}
 
 	deduped := dedupeAccounts(rawList, credFile)
@@ -168,6 +222,13 @@ func (s *Server) loadCredentialsLocked() int {
 		prev.Quarantined = st.Quarantined
 		prev.QuarantineReason = st.QuarantineReason
 		prev.Disabled = st.Disabled
+		prev.fileTransport = st.fileTransport
+		prev.fileWaaProofURL = st.fileWaaProofURL
+		prev.fileWaaProofTok = st.fileWaaProofTok
+		prev.fileCookieOwner = st.fileCookieOwner
+		prev.Transport = st.Transport
+		prev.WaaProofURL = st.WaaProofURL
+		prev.CookieOwner = st.CookieOwner
 		if len(st.Surfaces) > 0 {
 			if prev.Surfaces == nil {
 				prev.Surfaces = make(map[string]string, len(st.Surfaces))
@@ -189,6 +250,7 @@ func (s *Server) loadCredentialsLocked() int {
 			ac.ReloadFromDiskIfNewer()
 			ac.SetRuntimeOptions(cfg.Locale, cfg.BLOverride, cfg.ProtocolMode, st.AccountGroup, st.ProxyURL)
 		}
+		s.applyTransportOptions(cfg, prev)
 		deduped[i] = prev
 	}
 	if len(cfg.AccountPriority) > 0 {
@@ -262,6 +324,7 @@ func (s *Server) loadAccountStateFromFile(id, path string) (*AccountState, error
 	rec, _, _ := cookies.LoadAccountFile(path)
 	var capAt, rotAt time.Time
 	var importedFrom, profileID, acctGroup, qReason string
+	var fileTransport, fileWaaProofURL, fileWaaProofTok, fileCookieOwner string
 	var quarantined, disabled bool
 	surfaces := make(map[string]string)
 	if rec != nil {
@@ -274,6 +337,10 @@ func (s *Server) loadAccountStateFromFile(id, path string) (*AccountState, error
 		importedFrom = rec.ImportedFrom
 		profileID = rec.ProfileID
 		acctGroup = rec.AccountGroup
+		fileTransport = rec.Transport
+		fileWaaProofURL = rec.WaaProofURL
+		fileWaaProofTok = rec.WaaProofToken
+		fileCookieOwner = rec.CookieOwner
 		quarantined = rec.Quarantined
 		qReason = rec.QuarantineReason
 		disabled = rec.Disabled
@@ -291,7 +358,13 @@ func (s *Server) loadAccountStateFromFile(id, path string) (*AccountState, error
 	} else if rec != nil && rec.ProxyURL != "" {
 		proxyURL = rec.ProxyURL
 	}
+	effTransport := cfg.EffectiveTransport(id, fileTransport)
+	effProofURL := cfg.EffectiveWaaProofURL(id, fileWaaProofURL)
+	effProofTok := cfg.EffectiveWaaProofToken(id, fileWaaProofTok)
+	effOwner := cfg.EffectiveCookieOwner(fileCookieOwner, effProofURL)
 	ac.SetRuntimeOptions(cfg.Locale, cfg.BLOverride, cfg.ProtocolMode, acctGroup, proxyURL)
+	ac.SetWaaProofToken(effProofTok)
+	ac.SetTransportOptions(effTransport, effProofURL, effOwner)
 
 	return &AccountState{
 		ID:               id,
@@ -303,6 +376,13 @@ func (s *Server) loadAccountStateFromFile(id, path string) (*AccountState, error
 		ProfileID:        profileID,
 		AccountGroup:     acctGroup,
 		ProxyURL:         proxyURL,
+		Transport:        effTransport,
+		WaaProofURL:      effProofURL,
+		CookieOwner:      effOwner,
+		fileTransport:    fileTransport,
+		fileWaaProofURL:  fileWaaProofURL,
+		fileWaaProofTok:  fileWaaProofTok,
+		fileCookieOwner:  fileCookieOwner,
 		Quarantined:      quarantined,
 		QuarantineReason: qReason,
 		Disabled:         disabled,
@@ -353,7 +433,89 @@ func dedupeAccounts(list []*AccountState, credFile string) []*AccountState {
 	return out
 }
 
+func (s *Server) applyTransportOptions(cfg config.Config, a *AccountState) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	ft, fu, ftok, fo := a.fileTransport, a.fileWaaProofURL, a.fileWaaProofTok, a.fileCookieOwner
+	effTransport := cfg.EffectiveTransport(a.ID, ft)
+	effProofURL := cfg.EffectiveWaaProofURL(a.ID, fu)
+	effProofTok := cfg.EffectiveWaaProofToken(a.ID, ftok)
+	effOwner := cfg.EffectiveCookieOwner(fo, effProofURL)
+	a.Transport = effTransport
+	a.WaaProofURL = effProofURL
+	a.CookieOwner = effOwner
+	client := a.Client
+	a.mu.Unlock()
+	if tk, ok := client.(WaaProofTokenConfigurable); ok && tk != nil {
+		tk.SetWaaProofToken(effProofTok)
+	}
+	if tc, ok := client.(TransportConfigurable); ok && tc != nil {
+		tc.SetTransportOptions(effTransport, effProofURL, effOwner)
+	}
+}
+
+func (s *Server) accountTransportSnapshot(a *AccountState, cfg config.Config) (transportMode, waaProofURL, cookieOwner string, external bool) {
+	if a == nil {
+		effURL := strings.TrimRight(strings.TrimSpace(cfg.WaaProofURL), "/")
+		effOwner := cfg.EffectiveCookieOwner("", effURL)
+		return cfg.EffectiveTransport("", ""), effURL, effOwner, effOwner == "external"
+	}
+	a.mu.RLock()
+	client := a.Client
+	id := a.ID
+	t := a.Transport
+	u := a.WaaProofURL
+	o := a.CookieOwner
+	ft := a.fileTransport
+	fu := a.fileWaaProofURL
+	fo := a.fileCookieOwner
+	a.mu.RUnlock()
+	if tc, ok := client.(TransportConfigurable); ok && tc != nil {
+		return tc.TransportMode(), tc.WaaProofURL(), tc.CookieOwner(), tc.ExternalCookieOwner()
+	}
+	if t == "" {
+		t = cfg.EffectiveTransport(id, ft)
+	}
+	if u == "" {
+		u = cfg.EffectiveWaaProofURL(id, fu)
+	}
+	u = strings.TrimRight(strings.TrimSpace(u), "/")
+	if o == "" {
+		o = cfg.EffectiveCookieOwner(fo, u)
+	}
+	return t, u, o, strings.EqualFold(o, "external") || (strings.EqualFold(o, "auto") && u != "")
+}
+
+func (s *Server) accountTransportMode(a *AccountState, cfg config.Config) string {
+	mode, _, _, _ := s.accountTransportSnapshot(a, cfg)
+	if strings.EqualFold(mode, "webchannel") {
+		return "webchannel"
+	}
+	return "streamgenerate"
+}
+
+func (s *Server) isExternalCookieOwner(a *AccountState, cfg config.Config) bool {
+	_, _, _, external := s.accountTransportSnapshot(a, cfg)
+	return external
+}
+
+func (s *Server) filterStreamGenerateAccounts(accts []*AccountState, cfg config.Config) []*AccountState {
+	out := make([]*AccountState, 0, len(accts))
+	for _, a := range accts {
+		if a == nil {
+			continue
+		}
+		if s.accountTransportMode(a, cfg) != "webchannel" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
 func (s *Server) clientFor(a *AccountState) UpstreamClient {
+	cfg := s.cfgSnapshot()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if s.clientFactory != nil {
@@ -367,14 +529,38 @@ func (s *Server) clientFor(a *AccountState) UpstreamClient {
 		a.Client.ReloadFromDiskIfNewer()
 		return a.Client
 	}
+	applyOpts := func(ac *gemini.AccountClient) {
+		ft, fu, ftok, fo := a.fileTransport, a.fileWaaProofURL, a.fileWaaProofTok, a.fileCookieOwner
+		if ft == "" && a.Transport != "" {
+			ft = a.Transport
+		}
+		if fu == "" && a.WaaProofURL != "" {
+			fu = a.WaaProofURL
+		}
+		if fo == "" && a.CookieOwner != "" {
+			fo = a.CookieOwner
+		}
+		effTransport := cfg.EffectiveTransport(a.ID, ft)
+		effProofURL := cfg.EffectiveWaaProofURL(a.ID, fu)
+		effProofTok := cfg.EffectiveWaaProofToken(a.ID, ftok)
+		effOwner := cfg.EffectiveCookieOwner(fo, effProofURL)
+		ac.SetRuntimeOptions(cfg.Locale, cfg.BLOverride, cfg.ProtocolMode, a.AccountGroup, a.ProxyURL)
+		ac.SetWaaProofToken(effProofTok)
+		ac.SetTransportOptions(effTransport, effProofURL, effOwner)
+		a.Transport = effTransport
+		a.WaaProofURL = effProofURL
+		a.CookieOwner = effOwner
+	}
 	if a.FilePath != "" {
 		if ac, err := gemini.LoadAccountFromFile(a.FilePath, s.Pool, s.Rotator); err == nil {
 			ac.ID = a.ID
+			applyOpts(ac)
 			a.Client = ac
 			return ac
 		}
 	}
 	ac := gemini.NewAccountClient(a.ID, "", a.FilePath, s.Pool, s.Rotator)
+	applyOpts(ac)
 	a.Client = ac
 	return ac
 }
@@ -1089,6 +1275,13 @@ func (s *Server) consumeSessionCacheForGeneration(accountID, modelName string, h
 	return "", nil, 0
 }
 
+// pickFallbackAccountForAttachments selects an eligible replacement account.
+// Both StreamGenerate and WebChannel transports support attachments and
+// HistoryOffload natively.
+func (s *Server) pickFallbackAccountForAttachments(accts []*AccountState, tried map[string]bool, originGroup string, requested string, hasher *prompt.HistoryHasher, hasAttachments bool) (*AccountState, *gemini.ModelInfo) {
+	return s.pickFallbackAccount(accts, tried, originGroup, requested, hasher)
+}
+
 // pickFallbackAccount selects an eligible replacement and records one request
 // on it. A candidate that loses the admission race is skipped, not retried.
 func (s *Server) pickFallbackAccount(accts []*AccountState, tried map[string]bool, originGroup string, requested string, hasher *prompt.HistoryHasher) (*AccountState, *gemini.ModelInfo) {
@@ -1748,6 +1941,18 @@ func (s *Server) prepareGeneration(
 	toolsRaw any,
 	toolChoiceRaw any,
 ) (*preparedGeneration, error) {
+	return s.prepareGenerationWithTransportFilter(ctx, body, scope, messages, toolsRaw, toolChoiceRaw, "")
+}
+
+func (s *Server) prepareGenerationWithTransportFilter(
+	ctx context.Context,
+	body map[string]any,
+	scope AuthScope,
+	messages []map[string]any,
+	toolsRaw any,
+	toolChoiceRaw any,
+	transportFilter string,
+) (*preparedGeneration, error) {
 	rawModel, _ := body["model"].(string)
 	requested, inlineThink := gemini.ParseModelRequest(rawModel)
 
@@ -1781,6 +1986,17 @@ func (s *Server) prepareGeneration(
 		return nil, err
 	}
 
+	imageParts := prompt.ExtractImageParts(messages)
+	fullPrompt, overflowParts, flattenStats, err := prompt.FlattenMessagesWithStats(messages, toolsRaw, toolChoiceRaw, prompt.FlattenOptions{
+		StartIndex:      0,
+		MaxPromptChars:  cfg.MaxPromptChars,
+		MaxOldToolChars: cfg.MaxOldToolChars,
+		AllowOverflow:   cfg.HistoryOffload,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	candidatePool := accts
 	if scope.AccountID == "" && scope.Group != "" {
 		grouped := make([]*AccountState, 0, len(accts))
@@ -1798,6 +2014,12 @@ func (s *Server) prepareGeneration(
 		candidatePool = grouped
 	}
 
+	selectFromAccts := accts
+	if transportFilter == "streamgenerate" {
+		selectFromAccts = s.filterStreamGenerateAccounts(accts, cfg)
+		candidatePool = s.filterStreamGenerateAccounts(candidatePool, cfg)
+	}
+
 	var (
 		account *AccountState
 		model   *gemini.ModelInfo
@@ -1806,16 +2028,18 @@ func (s *Server) prepareGeneration(
 	)
 	rejected := make(map[string]bool, len(candidatePool))
 	maxTries := 1
-	if scope.AccountID == "" && len(candidatePool) > 1 {
+	if len(candidatePool) == 0 {
+		maxTries = 0
+	} else if scope.AccountID == "" && len(candidatePool) > 1 {
 		maxTries = len(candidatePool)
 	}
 	for tryIdx := 0; tryIdx < maxTries; tryIdx++ {
 		var poolSlice []*AccountState
 		if len(rejected) == 0 {
-			poolSlice = accts
+			poolSlice = selectFromAccts
 		} else {
-			poolSlice = make([]*AccountState, 0, len(accts))
-			for _, a := range accts {
+			poolSlice = make([]*AccountState, 0, len(selectFromAccts))
+			for _, a := range selectFromAccts {
 				if a != nil && !rejected[a.ID] {
 					poolSlice = append(poolSlice, a)
 				}
@@ -1932,17 +2156,6 @@ func (s *Server) prepareGeneration(
 		return nil, transport.NewUpstreamError(msg, 401, "authentication_error", nil, nil)
 	}
 
-	fullPrompt, overflowParts, flattenStats, err := prompt.FlattenMessagesWithStats(messages, toolsRaw, toolChoiceRaw, prompt.FlattenOptions{
-		StartIndex:      0,
-		MaxPromptChars:  cfg.MaxPromptChars,
-		MaxOldToolChars: cfg.MaxOldToolChars,
-		AllowOverflow:   cfg.HistoryOffload,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	imageParts := prompt.ExtractImageParts(messages)
 	fullAttachmentParts := make([]prompt.AttachmentPart, 0, len(overflowParts)+len(imageParts))
 	fullAttachmentParts = append(fullAttachmentParts, overflowParts...)
 	fullAttachmentParts = append(fullAttachmentParts, imageParts...)

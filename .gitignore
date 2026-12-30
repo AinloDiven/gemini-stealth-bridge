@@ -1,5 +1,7 @@
 # Compiled binaries & test artifacts
 /gsb
+/gsb.exe
+/gsb-linux-*
 *.test
 *.prof
 *.out

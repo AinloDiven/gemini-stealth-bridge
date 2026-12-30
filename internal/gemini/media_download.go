@@ -43,6 +43,11 @@ func mediaURL(raw string, base *url.URL) (*url.URL, bool) {
 // DownloadMedia fetches generated media without forwarding account cookies
 // outside their Google origin. A fallback URL follows the same rules.
 func (ac *AccountClient) DownloadMedia(ctx context.Context, rawURL, fallbackURL string) ([]byte, string, error) {
+	if ac.ExternalCookieOwner() {
+		if _, err := ac.syncCookiesFromBridge(ctx); err != nil {
+			return nil, "", err
+		}
+	}
 	var lastErr error
 	var sess *transport.Session
 	for i, raw := range [...]string{rawURL, fallbackURL} {

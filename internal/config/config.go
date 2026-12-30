@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -102,6 +103,13 @@ type Config struct {
 	// Reporting is the default because rejecting would take the renamed tier
 	// offline; strict deployments can opt in.
 	RejectLabelMismatch bool
+	Transport           string
+	TransportPerAccount map[string]string
+	WaaProofURL         string
+	WaaProofURLs        map[string]string
+	WaaProofToken       string
+	WaaProofTokens      map[string]string
+	CookieOwner         string
 }
 
 // Clone returns a deep copy of c with independent slices and maps so published
@@ -112,6 +120,9 @@ func (c Config) Clone() Config {
 	c.AccountGroups = maps.Clone(c.AccountGroups)
 	c.AccountPriority = slices.Clone(c.AccountPriority)
 	c.EgressPerAccount = maps.Clone(c.EgressPerAccount)
+	c.TransportPerAccount = maps.Clone(c.TransportPerAccount)
+	c.WaaProofURLs = maps.Clone(c.WaaProofURLs)
+	c.WaaProofTokens = maps.Clone(c.WaaProofTokens)
 	c.FieldSources = maps.Clone(c.FieldSources)
 	c.Warnings = slices.Clone(c.Warnings)
 	return c
@@ -238,6 +249,30 @@ func FromEnv() *Config {
 	groupTokens := parseKeyValMap(lookup("BRIDGE_GROUP_TOKENS"))
 	accountGroups := parseKeyValMap(lookup("BRIDGE_ACCOUNT_GROUP"))
 	egressPerAccount := parseKeyValMap(lookup("BRIDGE_EGRESS_PER_ACCOUNT"))
+
+	transportMode := lookupEnum("BRIDGE_TRANSPORT", "streamgenerate", []string{"streamgenerate", "webchannel"})
+	transportPerAccount := parseKeyValMap(lookup("BRIDGE_TRANSPORT_PER_ACCOUNT"))
+	for k, v := range transportPerAccount {
+		if norm := normalizeTransport(v); norm != "" {
+			transportPerAccount[k] = norm
+		} else {
+			warnings = append(warnings, fmt.Sprintf("invalid BRIDGE_TRANSPORT_PER_ACCOUNT[%q]=%q; expected streamgenerate or webchannel", k, v))
+			delete(transportPerAccount, k)
+		}
+	}
+	waaProofURL := lookup("BRIDGE_WAA_PROOF_URL")
+	if waaProofURL != "" && !isValidHTTPURL(waaProofURL) {
+		warnings = append(warnings, fmt.Sprintf("invalid BRIDGE_WAA_PROOF_URL=%q; expected http or https URL", waaProofURL))
+	}
+	waaProofURLs := parseKeyValMap(lookup("BRIDGE_WAA_PROOF_URLS"))
+	for _, k := range sortedMapKeys(waaProofURLs) {
+		if v := waaProofURLs[k]; !isValidHTTPURL(v) {
+			warnings = append(warnings, fmt.Sprintf("invalid BRIDGE_WAA_PROOF_URLS[%q]=%q; expected http or https URL", k, v))
+		}
+	}
+	waaProofToken := lookup("BRIDGE_WAA_PROOF_TOKEN")
+	waaProofTokens := parseKeyValMap(lookup("BRIDGE_WAA_PROOF_TOKENS"))
+	cookieOwner := lookupEnum("BRIDGE_COOKIE_OWNER", "auto", []string{"auto", "external", "gsb"})
 
 	rawThink := lookup("BRIDGE_DEFAULT_THINKING")
 	defThinkKey := strings.ToLower(rawThink)
@@ -376,6 +411,13 @@ func FromEnv() *Config {
 		AccountStrategy:         accountStrategy,
 		AccountPriority:         accountPriority,
 		EgressPerAccount:        egressPerAccount,
+		Transport:               transportMode,
+		TransportPerAccount:     transportPerAccount,
+		WaaProofURL:             waaProofURL,
+		WaaProofURLs:            waaProofURLs,
+		WaaProofToken:           waaProofToken,
+		WaaProofTokens:          waaProofTokens,
+		CookieOwner:             cookieOwner,
 		WebUI:                   lookupBool("BRIDGE_WEB_UI", false),
 		AdminKey:                lookup("BRIDGE_ADMIN_KEY"),
 		EnvFile:                 envFilePath,
@@ -389,22 +431,142 @@ func (c Config) Validate() error {
 	var errs []string
 	errs = append(errs, c.Warnings...)
 	if c.QuietHours != "" && !isValidQuietHours(c.QuietHours) {
-		msg := fmt.Sprintf("invalid BRIDGE_QUIET_HOURS=%q; expected HH:MM-HH:MM", c.QuietHours)
-		found := false
-		for _, w := range errs {
-			if w == msg {
-				found = true
-				break
-			}
+		appendUniqueErr(&errs, fmt.Sprintf("invalid BRIDGE_QUIET_HOURS=%q; expected HH:MM-HH:MM", c.QuietHours))
+	}
+	if c.Transport != "" && normalizeTransport(c.Transport) == "" {
+		appendUniqueErr(&errs, fmt.Sprintf("invalid BRIDGE_TRANSPORT=%q; expected streamgenerate or webchannel", c.Transport))
+	}
+	for _, k := range sortedMapKeys(c.TransportPerAccount) {
+		if v := c.TransportPerAccount[k]; normalizeTransport(v) == "" {
+			appendUniqueErr(&errs, fmt.Sprintf("invalid BRIDGE_TRANSPORT_PER_ACCOUNT[%q]=%q; expected streamgenerate or webchannel", k, v))
 		}
-		if !found {
-			errs = append(errs, msg)
+	}
+	if c.CookieOwner != "" && normalizeCookieOwner(c.CookieOwner) == "" {
+		appendUniqueErr(&errs, fmt.Sprintf("invalid BRIDGE_COOKIE_OWNER=%q; expected auto, external, or gsb", c.CookieOwner))
+	}
+	if strings.TrimSpace(c.WaaProofURL) != "" && !isValidHTTPURL(c.WaaProofURL) {
+		appendUniqueErr(&errs, fmt.Sprintf("invalid BRIDGE_WAA_PROOF_URL=%q; expected http or https URL", c.WaaProofURL))
+	}
+	for _, k := range sortedMapKeys(c.WaaProofURLs) {
+		if v := c.WaaProofURLs[k]; !isValidHTTPURL(v) {
+			appendUniqueErr(&errs, fmt.Sprintf("invalid BRIDGE_WAA_PROOF_URLS[%q]=%q; expected http or https URL", k, v))
 		}
 	}
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// EffectiveTransport resolves the transport mode for an account following:
+// BRIDGE_TRANSPORT_PER_ACCOUNT[acctID] -> account CredentialFile.Transport -> Config.Transport -> "streamgenerate".
+func (c Config) EffectiveTransport(acctID, acctTransport string) string {
+	if acctID != "" && len(c.TransportPerAccount) > 0 {
+		if v := normalizeTransport(c.TransportPerAccount[acctID]); v != "" {
+			return v
+		}
+	}
+	if v := normalizeTransport(acctTransport); v != "" {
+		return v
+	}
+	if v := normalizeTransport(c.Transport); v != "" {
+		return v
+	}
+	return "streamgenerate"
+}
+
+// EffectiveWaaProofURL resolves the WAA proof bridge URL for an account following:
+// BRIDGE_WAA_PROOF_URLS[acctID] -> account CredentialFile.WaaProofURL -> Config.WaaProofURL.
+func (c Config) EffectiveWaaProofURL(acctID, acctURL string) string {
+	if acctID != "" && len(c.WaaProofURLs) > 0 {
+		if v := strings.TrimSpace(c.WaaProofURLs[acctID]); v != "" {
+			return v
+		}
+	}
+	if v := strings.TrimSpace(acctURL); v != "" {
+		return v
+	}
+	return strings.TrimSpace(c.WaaProofURL)
+}
+
+// EffectiveWaaProofToken resolves the optional Bearer token for an account's
+// external proof bridge following:
+// BRIDGE_WAA_PROOF_TOKENS[acctID] -> account CredentialFile.WaaProofToken -> Config.WaaProofToken.
+func (c Config) EffectiveWaaProofToken(acctID, acctToken string) string {
+	if acctID != "" && len(c.WaaProofTokens) > 0 {
+		if v := strings.TrimSpace(c.WaaProofTokens[acctID]); v != "" {
+			return v
+		}
+	}
+	if v := strings.TrimSpace(acctToken); v != "" {
+		return v
+	}
+	return strings.TrimSpace(c.WaaProofToken)
+}
+
+// EffectiveCookieOwner resolves the single cookie rotation owner for an account:
+// explicit "external" or "gsb" (account-level first, then global Config.CookieOwner),
+// otherwise "auto" resolves to "external" when effectiveProofURL is non-empty and "gsb" otherwise.
+func (c Config) EffectiveCookieOwner(acctOwner, effectiveProofURL string) string {
+	switch normalizeCookieOwner(acctOwner) {
+	case "external", "gsb":
+		return normalizeCookieOwner(acctOwner)
+	}
+	switch normalizeCookieOwner(c.CookieOwner) {
+	case "external", "gsb":
+		return normalizeCookieOwner(c.CookieOwner)
+	}
+	if strings.TrimSpace(effectiveProofURL) != "" {
+		return "external"
+	}
+	return "gsb"
+}
+
+func normalizeTransport(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "streamgenerate", "webchannel":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return ""
+	}
+}
+
+func normalizeCookieOwner(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "auto", "external", "gsb":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return ""
+	}
+}
+
+func isValidHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+func sortedMapKeys(m map[string]string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func appendUniqueErr(errs *[]string, msg string) {
+	for _, existing := range *errs {
+		if existing == msg {
+			return
+		}
+	}
+	*errs = append(*errs, msg)
 }
 
 // Load returns a value copy of FromEnv().

@@ -2895,3 +2895,61 @@ func TestVerifyTokensSkipsAppFetchAndRIDVideoPoll(t *testing.T) {
 		t.Fatalf("unexpected isAsyncVideoPlaceholderText result")
 	}
 }
+
+func TestAltModelIDsMatchingAndWebChannelFallbackModels(t *testing.T) {
+	neon := ModelInfo{
+		ModelID:     "e6fa609c3fa255c0",
+		ModelName:   "gemini-neon",
+		DisplayName: "Deeper analysis",
+		Description: "Neon",
+		AltModelIDs: []string{"95a4c0abcba24364"},
+	}
+	if !IsMatchingServedModel(neon, "e6fa609c3fa255c0", "Neon") {
+		t.Fatal("primary ModelID must match")
+	}
+	if !IsMatchingServedModel(neon, "95a4c0abcba24364", "Neon") {
+		t.Fatal("AltModelIDs must be accepted alongside ModelID under RejectDowngrade")
+	}
+	if IsMatchingServedModel(neon, "8c46e95b1a07cecc", "Auto") {
+		t.Fatal("unrelated ModelID must still fail IsMatchingServedModel")
+	}
+	if ServedLabelMismatch(neon, "95a4c0abcba24364", "Neon") {
+		t.Fatal("AltModelIDs with matching label must not be reported as label mismatch")
+	}
+	if !ServedLabelMismatch(neon, "95a4c0abcba24364", "Carbon") {
+		t.Fatal("AltModelIDs with different tier label should report label mismatch")
+	}
+
+	fallback := WebChannelFallbackModels()
+	if len(fallback) != 4 {
+		t.Fatalf("expected 4 WebChannel fallback models, got %d", len(fallback))
+	}
+	check := func(idx int, wantID string, wantNum int, wantLevels []string) {
+		t.Helper()
+		m := fallback[idx]
+		if m.ModelID != wantID || m.ModelNumber != wantNum {
+			t.Fatalf("fallback[%d] = (%s, %d), want (%s, %d)", idx, m.ModelID, m.ModelNumber, wantID, wantNum)
+		}
+		if len(m.ThinkingLevels) != len(wantLevels) {
+			t.Fatalf("fallback[%d] levels = %v, want %v", idx, m.ThinkingLevels, wantLevels)
+		}
+		for i := range wantLevels {
+			if m.ThinkingLevels[i] != wantLevels[i] {
+				t.Fatalf("fallback[%d] levels = %v, want %v", idx, m.ThinkingLevels, wantLevels)
+			}
+		}
+	}
+	check(0, "8c46e95b1a07cecc", 6, []string{"low"})
+	check(1, "56fdd199312815e2", 1, []string{"low", "medium", "high"})
+	check(2, "e6fa609c3fa255c0", 3, []string{"low", "medium", "high"})
+	check(3, "95a4c0abcba24364", 2, []string{"low", "medium", "high"})
+	if len(fallback[2].AltModelIDs) != 1 || fallback[2].AltModelIDs[0] != "95a4c0abcba24364" {
+		t.Fatalf("expected Neon AltModelIDs=[95a4c0abcba24364], got %v", fallback[2].AltModelIDs)
+	}
+	if !MatchesModel(fallback[2], "gemini-4-neon") || !MatchesModel(fallback[2], "gemini-4-argon") {
+		t.Fatalf("expected WebChannelFallbackModels Neon to match gemini-4-neon and gemini-4-argon, got aliases=%v", fallback[2].Aliases)
+	}
+	if !MatchesModel(ModelInfo{ModelName: "gemini-neon"}, "gemini-4-neon") {
+		t.Fatal("expected MatchesModel to match gemini-4-neon for live gemini-neon entry")
+	}
+}

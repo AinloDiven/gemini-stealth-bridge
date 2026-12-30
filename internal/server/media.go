@@ -710,11 +710,12 @@ func (s *Server) executeServerSideMediaCalls(
 			DurationSec: durSec,
 			OutputPath:  outPath,
 		}
+		originGroup := account.AccountGroup
+		tried := map[string]bool{account.ID: true}
+		fallbackModelName := model.ModelName
+
 		items, replyText, genErr := s.runMediaGenerationOnAccount(ctx, account, model, mType, mPrompt, mParams)
 		if (genErr != nil || len(items) == 0) && scope.AccountID == "" {
-			originGroup := account.AccountGroup
-			tried := map[string]bool{account.ID: true}
-			fallbackModelName := model.ModelName
 			for range len(accts) {
 				nextAcct, nextModel := s.pickFallbackAccount(accts, tried, originGroup, fallbackModelName, nil)
 				if nextAcct == nil || nextModel == nil {

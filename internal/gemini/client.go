@@ -3,9 +3,8 @@ package gemini
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/azrinaldi/gemini-stealth-bridge/internal/cookies"
-	"github.com/azrinaldi/gemini-stealth-bridge/internal/transport"
 	"log"
 	"math"
 	"net/url"
@@ -17,6 +16,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/azrinaldi/gemini-stealth-bridge/internal/cookies"
+	"github.com/azrinaldi/gemini-stealth-bridge/internal/proof"
+	"github.com/azrinaldi/gemini-stealth-bridge/internal/transport"
+	"github.com/azrinaldi/gemini-stealth-bridge/internal/webchannel"
 )
 
 const (
@@ -45,6 +49,9 @@ var (
 	snlm0eRe     = regexp.MustCompile(`"SNlM0e":"([^"]+)"`)
 	cfb2hRe      = regexp.MustCompile(`"cfb2h":"([^"]+)"`)
 	fdrfjeRe     = regexp.MustCompile(`"FdrFJe":"([^"]+)"`)
+	qrtxKRe      = regexp.MustCompile(`"QrtxK":"([^"]+)"`)
+	d2zJAeRe     = regexp.MustCompile(`"d2zJAe":"([^"]+)"`)
+	pi9wobRe     = regexp.MustCompile(`"PI9WOb":"([^"]+)"`)
 	pushIDRe     = regexp.MustCompile(`"(?:qKIAYe|q2k)":"(feeds/[a-z0-9]+)"`)
 	pctxRe       = regexp.MustCompile(`"Ylro7b":"([^"]{4,400})"`)
 	emailRe      = regexp.MustCompile(`"oPEP7c":"([^"]+)"`)
@@ -113,9 +120,24 @@ type AccountClient struct {
 	proxyURL         string
 	surfaces         map[string]string
 	locale           string
-	blOverride       string
-	protocolMode     string
-	authUser         int
+	blOverride             string
+	protocolMode           string
+	authUser               int
+	transportMode          string
+	waaProofURL            string
+	waaProofToken          string
+	cookieOwner            string
+	fileTransport          string
+	fileWaaProofURL        string
+	fileWaaProofToken      string
+	fileCookieOwner        string
+	proofClient            *proof.Client
+	pageAPIKey             string
+	serverToken            string
+	clientUUID             string
+	lastBridgeCookieHdr    string
+	lastRotatorCookieCount int
+	tz                     string
 }
 
 // NewAccountClient creates an AccountClient for a specific Google account.
@@ -130,6 +152,9 @@ func NewAccountClient(id, cookieHeader, filePath string, pool *transport.Pool, r
 		pushID:                 defaultPushID,
 		locale:                 "en",
 		protocolMode:           "bridge",
+		transportMode:          "streamgenerate",
+		cookieOwner:            "auto",
+		clientUUID:             NewWebChannelUUID(),
 		surfaces:               make(map[string]string),
 	}
 	if filePath != "" {
@@ -191,6 +216,12 @@ func LoadAccountFromFile(path string, pool *transport.Pool, rotator *cookies.Rot
 	if rec.FSid != "" && rec.LastReqID >= 100000 {
 		ac.reqCounter.Store(rec.LastReqID)
 	}
+	ac.fileTransport = rec.Transport
+	ac.fileWaaProofURL = rec.WaaProofURL
+	ac.fileWaaProofToken = rec.WaaProofToken
+	ac.fileCookieOwner = rec.CookieOwner
+	ac.waaProofToken = strings.TrimSpace(rec.WaaProofToken)
+	ac.SetTransportOptions(rec.Transport, rec.WaaProofURL, rec.CookieOwner)
 	return ac, nil
 }
 
@@ -233,6 +264,135 @@ func (ac *AccountClient) SetRuntimeOptions(locale, blOverride, protocolMode, acc
 	}
 	ac.accountGroup = accountGroup
 	ac.proxyURL = proxyURL
+}
+
+func normalizeTransportMode(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), "webchannel") {
+		return "webchannel"
+	}
+	return "streamgenerate"
+}
+
+func normalizeCookieOwner(owner string) string {
+	switch strings.ToLower(strings.TrimSpace(owner)) {
+	case "external":
+		return "external"
+	case "gsb":
+		return "gsb"
+	default:
+		return "auto"
+	}
+}
+
+func (ac *AccountClient) externalCookieOwnerLocked() bool {
+	switch ac.cookieOwner {
+	case "external":
+		return true
+	case "gsb":
+		return false
+	default:
+		return ac.waaProofURL != ""
+	}
+}
+
+// SetTransportOptions configures the account's runtime transport mode
+// ("streamgenerate" | "webchannel"), external WAA proof bridge URL, and cookie
+// rotation owner ("auto" | "external" | "gsb") without altering the account's
+// persisted per-account CredentialFile overrides.
+func (ac *AccountClient) SetTransportOptions(transportMode, waaProofURL, cookieOwner string) {
+	effTransport := normalizeTransportMode(transportMode)
+	effProofURL := strings.TrimRight(strings.TrimSpace(waaProofURL), "/")
+	effOwner := normalizeCookieOwner(cookieOwner)
+
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	if ac.transportMode != effTransport {
+		ac.modelsCache = nil
+		ac.modelsCachedAt = time.Time{}
+	}
+	ac.transportMode = effTransport
+	ac.waaProofURL = effProofURL
+	ac.cookieOwner = effOwner
+	if effProofURL == "" {
+		ac.proofClient = nil
+	} else if ac.proofClient == nil || ac.proofClient.BaseURL != effProofURL {
+		ac.proofClient = proof.NewClientWithToken(effProofURL, ac.waaProofToken)
+	} else {
+		ac.proofClient.Token = ac.waaProofToken
+	}
+}
+
+// SetWaaProofToken configures the optional Bearer token sent to the external
+// WAA proof bridge without mutating persisted CredentialFile fields.
+func (ac *AccountClient) SetWaaProofToken(token string) {
+	t := strings.TrimSpace(token)
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	ac.waaProofToken = t
+	if ac.proofClient != nil {
+		ac.proofClient.Token = t
+	}
+}
+
+// WaaProofToken returns the configured external proof bridge Bearer token, if any.
+func (ac *AccountClient) WaaProofToken() string {
+	ac.mu.RLock()
+	defer ac.mu.RUnlock()
+	return ac.waaProofToken
+}
+
+// SetFileTransportOptions updates the per-account transport fields persisted to
+// CredentialFile on disk (for explicit per-account onboarding/import) and
+// applies the corresponding runtime options.
+func (ac *AccountClient) SetFileTransportOptions(transportMode, waaProofURL, cookieOwner string) {
+	ac.mu.Lock()
+	ac.fileTransport = strings.TrimSpace(transportMode)
+	ac.fileWaaProofURL = strings.TrimRight(strings.TrimSpace(waaProofURL), "/")
+	ac.fileCookieOwner = strings.TrimSpace(cookieOwner)
+	ac.mu.Unlock()
+	ac.SetTransportOptions(transportMode, waaProofURL, cookieOwner)
+}
+
+// SetTimezone configures the IANA timezone sent in WebChannel extension headers.
+func (ac *AccountClient) SetTimezone(tz string) {
+	ac.mu.Lock()
+	ac.tz = strings.TrimSpace(tz)
+	ac.mu.Unlock()
+}
+
+// TransportMode returns the effective transport mode ("streamgenerate" or "webchannel").
+func (ac *AccountClient) TransportMode() string {
+	ac.mu.RLock()
+	defer ac.mu.RUnlock()
+	if ac.transportMode == "webchannel" {
+		return "webchannel"
+	}
+	return "streamgenerate"
+}
+
+// WaaProofURL returns the configured WAA proof bridge URL, if any.
+func (ac *AccountClient) WaaProofURL() string {
+	ac.mu.RLock()
+	defer ac.mu.RUnlock()
+	return ac.waaProofURL
+}
+
+// CookieOwner returns the resolved cookie rotation owner ("external" or "gsb").
+func (ac *AccountClient) CookieOwner() string {
+	ac.mu.RLock()
+	defer ac.mu.RUnlock()
+	if ac.externalCookieOwnerLocked() {
+		return "external"
+	}
+	return "gsb"
+}
+
+// ExternalCookieOwner reports whether an external proof bridge owns cookie
+// rotation for this account (so gsb must yield RotateCookies).
+func (ac *AccountClient) ExternalCookieOwner() bool {
+	ac.mu.RLock()
+	defer ac.mu.RUnlock()
+	return ac.externalCookieOwnerLocked()
 }
 
 // SetQuarantined updates the quarantine state and persists it to disk.
@@ -374,6 +534,28 @@ func (ac *AccountClient) ReloadFromDiskIfNewer() bool {
 	if rec.ProxyURL != "" {
 		ac.proxyURL = rec.ProxyURL
 	}
+	ac.fileTransport = rec.Transport
+	ac.fileWaaProofURL = rec.WaaProofURL
+	ac.fileWaaProofToken = rec.WaaProofToken
+	ac.fileCookieOwner = rec.CookieOwner
+	if rec.WaaProofToken != "" {
+		ac.waaProofToken = strings.TrimSpace(rec.WaaProofToken)
+	}
+	if rec.Transport != "" {
+		ac.transportMode = normalizeTransportMode(rec.Transport)
+	}
+	if rec.WaaProofURL != "" {
+		u := strings.TrimRight(strings.TrimSpace(rec.WaaProofURL), "/")
+		ac.waaProofURL = u
+		if ac.proofClient == nil || ac.proofClient.BaseURL != u {
+			ac.proofClient = proof.NewClientWithToken(u, ac.waaProofToken)
+		} else {
+			ac.proofClient.Token = ac.waaProofToken
+		}
+	}
+	if rec.CookieOwner != "" {
+		ac.cookieOwner = normalizeCookieOwner(rec.CookieOwner)
+	}
 	if len(rec.Surfaces) > 0 {
 		if ac.surfaces == nil {
 			ac.surfaces = make(map[string]string, len(rec.Surfaces))
@@ -389,6 +571,9 @@ func (ac *AccountClient) ReloadFromDiskIfNewer() bool {
 		ac.cookieGen.Store(newGen)
 		ac.reloadGen.Add(1)
 		ac.bootstrappedAt = time.Time{}
+		ac.pageAPIKey = ""
+		ac.serverToken = ""
+		ac.lastBridgeCookieHdr = ""
 		ac.modelsCache = nil
 	}
 	key := ac.sessionKeyLocked()
@@ -434,10 +619,12 @@ func (ac *AccountClient) CookieHeader() string {
 	return ac.cookieHeader
 }
 
-// InvalidateAuth clears the cached SNlM0e token so the next call re-bootstraps.
+// InvalidateAuth clears cached WIZ/XSRF tokens so the next call re-bootstraps.
 func (ac *AccountClient) InvalidateAuth() {
 	ac.mu.Lock()
 	ac.at = ""
+	ac.pageAPIKey = ""
+	ac.serverToken = ""
 	ac.fromDiskAT = false
 	ac.bootstrappedAt = time.Time{}
 	ac.mu.Unlock()
@@ -471,6 +658,26 @@ func (ac *AccountClient) absorbAndPersistCookiesWithGen(setCookies []string, exp
 	return changed
 }
 
+func filterExternalOwnerSetCookies(setCookies []string) []string {
+	out := make([]string, 0, len(setCookies))
+	for _, raw := range setCookies {
+		head := raw
+		if semi := strings.IndexByte(raw, ';'); semi >= 0 {
+			head = raw[:semi]
+		}
+		eq := strings.IndexByte(head, '=')
+		if eq <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(head[:eq])
+		if strings.EqualFold(name, "__Secure-1PSIDTS") || strings.EqualFold(name, "__Secure-3PSIDTS") {
+			continue
+		}
+		out = append(out, raw)
+	}
+	return out
+}
+
 func (ac *AccountClient) absorbAndPersistCookiesWithGenNext(setCookies []string, expectedGen uint64, enforceGen bool) (bool, uint64) {
 	if len(setCookies) == 0 {
 		return false, expectedGen
@@ -481,7 +688,16 @@ func (ac *AccountClient) absorbAndPersistCookiesWithGenNext(setCookies []string,
 		ac.mu.Unlock()
 		return false, curGen
 	}
-	merged, changed := cookies.AbsorbSetCookie(ac.cookieHeader, setCookies)
+	effectiveCookies := setCookies
+	if ac.externalCookieOwnerLocked() {
+		effectiveCookies = filterExternalOwnerSetCookies(setCookies)
+		if len(effectiveCookies) == 0 {
+			curGen := ac.cookieGen.Load()
+			ac.mu.Unlock()
+			return false, curGen
+		}
+	}
+	merged, changed := cookies.AbsorbSetCookie(ac.cookieHeader, effectiveCookies)
 	if !changed {
 		curGen := ac.cookieGen.Load()
 		ac.mu.Unlock()
@@ -566,6 +782,10 @@ func (ac *AccountClient) persistStateWithOptions(bumpRotatedAt bool) {
 		Disabled:         ac.disabled,
 		AccountGroup:     ac.accountGroup,
 		ProxyURL:         ac.proxyURL,
+		Transport:        ac.fileTransport,
+		WaaProofURL:      ac.fileWaaProofURL,
+		WaaProofToken:    ac.fileWaaProofToken,
+		CookieOwner:      ac.fileCookieOwner,
 		Surfaces:         surfCopy,
 	}
 	ac.mu.Unlock()
@@ -693,9 +913,102 @@ func (ac *AccountClient) acquireSession(ctx context.Context) (*transport.Session
 	return ac.Pool.AcquireWithProxyWithGen(ctx, key, cookie, proxy, gen)
 }
 
+// syncCookiesFromBridge fetches the current cookie jar from the configured
+// external proof bridge (GET /cookies), enforces the cross-account SAPISID
+// guard, and updates ac.cookieHeader, Pool session, WIZ cache, and disk state
+// when the bridge jar has changed.
+func (ac *AccountClient) syncCookiesFromBridge(ctx context.Context) (bool, error) {
+	ac.mu.RLock()
+	external := ac.externalCookieOwnerLocked()
+	pc := ac.proofClient
+	ac.mu.RUnlock()
+	if !external {
+		return false, nil
+	}
+	if pc == nil {
+		return false, transport.NewUpstreamError("WAA proof bridge is not configured for external cookie sync", 503, "proof_unavailable", nil, nil)
+	}
+
+	rawCookies, bridgeHdr, err := pc.Cookies(ctx)
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return false, transport.NewUpstreamError("request cancelled", 499, "client_cancelled", nil, err)
+		}
+		return false, transport.NewUpstreamError("failed to sync cookies from proof bridge: "+err.Error(), 503, "proof_unavailable", nil, err)
+	}
+	bridgeHdr = strings.TrimSpace(bridgeHdr)
+	if bridgeHdr == "" {
+		return false, transport.NewUpstreamError("proof bridge returned empty cookie jar", 503, "proof_unavailable", nil, nil)
+	}
+	bridgeSAPISID := cookies.ExtractSAPISID(bridgeHdr)
+
+	ac.mu.Lock()
+	if ac.persistRetired.Load() {
+		ac.mu.Unlock()
+		return false, transport.NewUpstreamError("account credentials changed; retry the request", 403, "account_disabled", nil, nil)
+	}
+	curSAPISID := cookies.ExtractSAPISID(ac.cookieHeader)
+	if curSAPISID != "" && curSAPISID != bridgeSAPISID {
+		acctID := ac.ID
+		ac.mu.Unlock()
+		return false, transport.NewUpstreamError(
+			fmt.Sprintf("bridge cookie SAPISID mismatch for account %s; refusing to overwrite account cookies", acctID),
+			401,
+			"cookie_owner_mismatch",
+			nil,
+			nil,
+		)
+	}
+	ac.lastRotatorCookieCount = len(rawCookies)
+	if ac.lastBridgeCookieHdr != "" && bridgeHdr == ac.lastBridgeCookieHdr {
+		ac.mu.Unlock()
+		return false, nil
+	}
+	ac.lastBridgeCookieHdr = bridgeHdr
+	mergedMap := cookies.ParseHeader(ac.cookieHeader)
+	for k, v := range cookies.ParseHeader(bridgeHdr) {
+		mergedMap[k] = v
+	}
+	mergedHdr := cookies.CanonicalHeader(mergedMap)
+	if mergedHdr == "" {
+		mergedHdr = bridgeHdr
+	}
+	if mergedHdr == ac.cookieHeader {
+		ac.mu.Unlock()
+		return false, nil
+	}
+	ac.cookieHeader = mergedHdr
+	newGen := cookieVersion.Add(1)
+	ac.cookieGen.Store(newGen)
+	ac.at = ""
+	ac.fromDiskAT = false
+	ac.bootstrappedAt = time.Time{}
+	ac.pageAPIKey = ""
+	ac.serverToken = ""
+	key := ac.sessionKeyLocked()
+	hasFile := ac.FilePath != ""
+	ac.mu.Unlock()
+
+	if ac.Pool != nil {
+		if s := ac.Pool.Existing(key); s != nil {
+			s.QueueCookieUpdateWithGen(mergedHdr, newGen)
+		}
+	}
+	if hasFile {
+		ac.persistState()
+	}
+	return true, nil
+}
+
 // Bootstrap loads https://gemini.google.com/app over the account's stealth session
-// and extracts SNlM0e (at), cfb2h (bl), FdrFJe (f.sid), pushId, pctx, and email.
+// and extracts SNlM0e (at), cfb2h (bl), FdrFJe (f.sid), QrtxK, d2zJAe, PI9WOb,
+// pushId, pctx, and email.
 func (ac *AccountClient) Bootstrap(ctx context.Context) error {
+	if ac.ExternalCookieOwner() {
+		if _, err := ac.syncCookiesFromBridge(ctx); err != nil {
+			return err
+		}
+	}
 	sess, err := ac.acquireSession(ctx)
 	if err != nil {
 		return err
@@ -789,6 +1102,23 @@ func (ac *AccountClient) bootstrapOnClient(ctx context.Context, sc *transport.St
 		return doFetchURL(appURL, authUser, chainGen)
 	}
 
+	webchannelMode := ac.TransportMode() == "webchannel"
+	hasRequiredTokens := func(at, bl, pageAPIKey, serverToken string) bool {
+		if webchannelMode {
+			ac.mu.RLock()
+			hasBLOverride := ac.blOverride != ""
+			ac.mu.RUnlock()
+			return pageAPIKey != "" && serverToken != "" && (bl != "" || hasBLOverride)
+		}
+		return at != ""
+	}
+	hasValidCachedTokensLocked := func() bool {
+		if webchannelMode {
+			return ac.pageAPIKey != "" && ac.serverToken != "" && ac.bl != ""
+		}
+		return ac.at != "" && ac.fromDiskAT
+	}
+
 	for attempt := 0; attempt < 2; attempt++ {
 		res, bootFetchGen, err := doFetchApp()
 		if err != nil {
@@ -798,55 +1128,64 @@ func (ac *AccountClient) bootstrapOnClient(ctx context.Context, sc *transport.St
 			return classifyUpstreamAuthOrBan(res.Status, res.Headers, res.Body, "upstream_http_error")
 		}
 
-		at := ""
+		var at, bl, pageAPIKey, serverToken string
+		extractTokens := func(body string) {
+			at = matchFirst(snlm0eRe, body)
+			bl = matchFirst(cfb2hRe, body)
+			pageAPIKey = matchFirst(d2zJAeRe, body)
+			serverToken = matchFirst(pi9wobRe, body)
+		}
 		if res.Status == 200 {
-			at = matchFirst(snlm0eRe, res.Body)
+			extractTokens(res.Body)
 		}
 		// A refresh can renew rotating cookies, but bootstrap must retry only the
 		// configured account slot.
-		if res.Status != 200 || at == "" {
+		if res.Status != 200 || !hasRequiredTokens(at, bl, pageAPIKey, serverToken) {
 			if ac.cookieGen.Load() != bootFetchGen {
 				if attempt == 0 {
 					continue
 				}
 				ac.mu.RLock()
-				hasValidAT := ac.at != "" && ac.fromDiskAT
+				hasValid := hasValidCachedTokensLocked()
 				ac.mu.RUnlock()
-				if hasValidAT {
+				if hasValid {
 					return nil
 				}
 				return transport.NewUpstreamError("session cookies changed during bootstrap; please retry", 503, "upstream_transient", nil, nil)
 			}
-			bootStartGen := ac.cookieGen.Load()
-			if rotRes, rotErr := ac.rotateOnClient(ctx, sc); rotErr == nil && rotRes != nil {
-				if rotRes.Status == 429 {
-					var headers map[string]string
-					if rotRes.RetryAfter != "" {
-						headers = map[string]string{"retry-after": rotRes.RetryAfter}
-					}
-					return transport.NewUpstreamError("cookie rotation rate limited (HTTP 429)", 429, "rate_limit_error", headers, nil)
-				}
-				if rotRes.Rotated || ac.cookieGen.Load() != bootStartGen {
-					retryRes, retryGen, retryErr := doFetchApp()
-					if retryErr != nil {
-						return retryErr
-					}
-					res = retryRes
-					bootFetchGen = retryGen
-					if res.Status == 200 {
-						at = matchFirst(snlm0eRe, res.Body)
-					}
-					if (res.Status != 200 || at == "") && ac.cookieGen.Load() != bootFetchGen {
-						if attempt == 0 {
-							continue
+			if !ac.ExternalCookieOwner() {
+				bootStartGen := ac.cookieGen.Load()
+				if rotRes, rotErr := ac.rotateOnClient(ctx, sc); rotErr == nil && rotRes != nil {
+					if rotRes.Status == 429 {
+						var headers map[string]string
+						if rotRes.RetryAfter != "" {
+							headers = map[string]string{"retry-after": rotRes.RetryAfter}
 						}
-						ac.mu.RLock()
-						hasValidAT := ac.at != "" && ac.fromDiskAT
-						ac.mu.RUnlock()
-						if hasValidAT {
-							return nil
+						return transport.NewUpstreamError("cookie rotation rate limited (HTTP 429)", 429, "rate_limit_error", headers, nil)
+					}
+					if rotRes.Rotated || ac.cookieGen.Load() != bootStartGen {
+						retryRes, retryGen, retryErr := doFetchApp()
+						if retryErr != nil {
+							return retryErr
 						}
-						return transport.NewUpstreamError("session cookies changed during bootstrap; please retry", 503, "upstream_transient", nil, nil)
+						res = retryRes
+						bootFetchGen = retryGen
+						at, bl, pageAPIKey, serverToken = "", "", "", ""
+						if res.Status == 200 {
+							extractTokens(res.Body)
+						}
+						if (res.Status != 200 || !hasRequiredTokens(at, bl, pageAPIKey, serverToken)) && ac.cookieGen.Load() != bootFetchGen {
+							if attempt == 0 {
+								continue
+							}
+							ac.mu.RLock()
+							hasValid := hasValidCachedTokensLocked()
+							ac.mu.RUnlock()
+							if hasValid {
+								return nil
+							}
+							return transport.NewUpstreamError("session cookies changed during bootstrap; please retry", 503, "upstream_transient", nil, nil)
+						}
 					}
 				}
 			}
@@ -856,8 +1195,8 @@ func (ac *AccountClient) bootstrapOnClient(ctx context.Context, sc *transport.St
 			return classifyUpstreamAuthOrBan(res.Status, res.Headers, res.Body, "upstream_http_error")
 		}
 
-		bl := matchFirst(cfb2hRe, res.Body)
 		fSid := matchFirst(fdrfjeRe, res.Body)
+		qrtxK := matchFirst(qrtxKRe, res.Body)
 		pushID := matchFirst(pushIDRe, res.Body)
 		pctx := matchFirst(pctxRe, res.Body)
 		email := matchFirst(emailRe, res.Body)
@@ -866,11 +1205,11 @@ func (ac *AccountClient) bootstrapOnClient(ctx context.Context, sc *transport.St
 		}
 		tier := matchFirst(tierRe, res.Body)
 
-		if at == "" {
+		if !hasRequiredTokens(at, bl, pageAPIKey, serverToken) {
 			if strings.Contains(res.Body, "TOS_VIOLATION") || strings.Contains(res.Body, "PERMISSION_DENIED") {
 				return transport.NewUpstreamError("account banned or restricted upstream (TOS_VIOLATION / PERMISSION_DENIED)", 403, "account_banned", res.Headers, nil)
 			}
-			if ac.verifyTokensOnClient(ctx, sc) {
+			if !webchannelMode && ac.verifyTokensOnClient(ctx, sc) {
 				return nil
 			}
 			ac.mu.RLock()
@@ -886,6 +1225,15 @@ func (ac *AccountClient) bootstrapOnClient(ctx context.Context, sc *transport.St
 			case parsed["__Secure-1PSIDTS"] == "":
 				hint = " (missing __Secure-1PSIDTS cookie — export all cookies from https://gemini.google.com/app or use gsb --login <name>)"
 			}
+			if webchannelMode {
+				return transport.NewUpstreamError(
+					"could not extract WebChannel WIZ tokens (d2zJAe / PI9WOb / cfb2h); the saved session is expired or incomplete"+hint,
+					401,
+					"upstream_auth_error",
+					res.Headers,
+					nil,
+				)
+			}
 			return transport.NewUpstreamError(
 				"could not extract SNlM0e (at token); the saved session is expired or incomplete — run `gsb --login <name>` to sign in again, then re-import (browser cookie exports copied without signing in usually expire immediately)"+hint,
 				401,
@@ -897,20 +1245,33 @@ func (ac *AccountClient) bootstrapOnClient(ctx context.Context, sc *transport.St
 		nowISO := time.Now().UTC().Format(time.RFC3339)
 		ac.mu.Lock()
 		if ac.cookieGen.Load() != bootFetchGen {
-			hasValidAT := ac.at != "" && ac.fromDiskAT
+			hasValid := hasValidCachedTokensLocked()
 			ac.mu.Unlock()
 			if attempt == 0 {
 				continue
 			}
-			if hasValidAT {
+			if hasValid {
 				return nil
 			}
 			return transport.NewUpstreamError("session cookies changed during bootstrap; please retry", 503, "upstream_transient", nil, nil)
 		}
-		ac.at = at
-		ac.tokenFetchedAt = nowISO
-		ac.tokenSource = "bridge"
-		ac.fromDiskAT = false
+		if at != "" {
+			ac.at = at
+			ac.tokenFetchedAt = nowISO
+			ac.tokenSource = "bridge"
+			ac.fromDiskAT = false
+		}
+		if pageAPIKey != "" {
+			ac.pageAPIKey = pageAPIKey
+		}
+		if serverToken != "" {
+			ac.serverToken = serverToken
+		}
+		if qrtxK != "" {
+			if n, convErr := strconv.Atoi(qrtxK); convErr == nil && n >= 0 && ac.authUser == 0 {
+				ac.authUser = n
+			}
+		}
 		if ac.blOverride != "" {
 			ac.bl = ac.blOverride
 			log.Printf("[gemini] account %s using BRIDGE_BL_OVERRIDE=%s", ac.ID, ac.blOverride)
@@ -1011,8 +1372,226 @@ func (ac *AccountClient) NeedsXSRFPrewarm(maxAge time.Duration) bool {
 	return ac.fromDiskAT && ac.at != ""
 }
 
+func (ac *AccountClient) ensureWebChannelBootstrapped(ctx context.Context, sc *transport.StealthClient) error {
+	ac.mu.RLock()
+	ready := ac.pageAPIKey != "" && ac.serverToken != "" && (ac.bl != "" || ac.blOverride != "") && !ac.bootstrappedAt.IsZero() && time.Since(ac.bootstrappedAt) < xsrfTTL
+	ac.mu.RUnlock()
+	if ready {
+		return nil
+	}
+	ac.bootMu.Lock()
+	defer ac.bootMu.Unlock()
+	ac.mu.RLock()
+	ready = ac.pageAPIKey != "" && ac.serverToken != "" && (ac.bl != "" || ac.blOverride != "") && !ac.bootstrappedAt.IsZero() && time.Since(ac.bootstrappedAt) < xsrfTTL
+	ac.mu.RUnlock()
+	if ready {
+		return nil
+	}
+	return ac.bootstrapOnClient(ctx, sc)
+}
+
+func resolveTimezone(tz string) string {
+	if s := strings.TrimSpace(tz); s != "" {
+		return s
+	}
+	if envTZ := strings.TrimSpace(os.Getenv("TZ")); envTZ != "" {
+		return envTZ
+	}
+	if loc := time.Now().Location().String(); loc != "" && loc != "Local" {
+		return loc
+	}
+	return "UTC"
+}
+
+func (ac *AccountClient) streamWebChannelLocked(
+	ctx context.Context,
+	sc *transport.StealthClient,
+	leasedCookie string,
+	prompt string,
+	opts StreamOptions,
+	onFrame func(update *LineParseResult) error,
+) (*StreamResponse, error) {
+	if ac.ExternalCookieOwner() {
+		if _, err := ac.syncCookiesFromBridge(ctx); err != nil {
+			return nil, err
+		}
+	}
+	bootStart := time.Now()
+	if err := ac.ensureWebChannelBootstrapped(ctx, sc); err != nil {
+		return nil, err
+	}
+	bootstrapMs := time.Since(bootStart).Milliseconds()
+
+	ac.mu.Lock()
+	if ac.clientUUID == "" {
+		ac.clientUUID = NewWebChannelUUID()
+	}
+	clientUUID := ac.clientUUID
+	pc := ac.proofClient
+	cookie := ac.cookieHeader
+	if cookie == "" && leasedCookie != "" {
+		cookie = leasedCookie
+	}
+	authUser := strconv.Itoa(ac.authUser)
+	apiKey := ac.pageAPIKey
+	serverToken := ac.serverToken
+	at := ac.at
+	fSid := ac.fSid
+	bl := ac.bl
+	if ac.blOverride != "" {
+		bl = ac.blOverride
+	}
+	if bl == "" {
+		bl = DefaultBL
+	}
+	lang := opts.Language
+	if lang == "" {
+		lang = ac.locale
+	}
+	if lang == "" {
+		lang = "en"
+	}
+	tz := resolveTimezone(ac.tz)
+	ac.mu.Unlock()
+
+	if pc == nil {
+		return nil, transport.NewUpstreamError("WAA proof bridge is not configured", 503, "proof_unavailable", nil, nil)
+	}
+	if apiKey == "" || serverToken == "" {
+		return nil, transport.NewUpstreamError("missing WebChannel WIZ tokens (d2zJAe / PI9WOb)", 401, "upstream_auth_error", nil, nil)
+	}
+
+	var (
+		asyncVideoCID      string
+		asyncVideoRefCID   string
+		videoToolActive    bool
+		sawGeneratedVideo  bool
+		sawFinalVideoReply bool
+		firstRCID          string
+		lastRID            string
+	)
+	wrappedOnFrame := func(update *LineParseResult) error {
+		if update != nil {
+			if update.RID != "" {
+				lastRID = update.RID
+			}
+			if update.AsyncVideoRefCID != "" {
+				asyncVideoRefCID = update.AsyncVideoRefCID
+			}
+			if update.VideoToolActive {
+				videoToolActive = true
+				if update.AsyncVideoCID != "" {
+					asyncVideoCID = update.AsyncVideoCID
+				} else if update.CID != "" && asyncVideoCID == "" {
+					asyncVideoCID = update.CID
+				}
+			}
+			if asyncVideoRefCID != "" && (videoToolActive || asyncVideoCID != "") {
+				asyncVideoCID = asyncVideoRefCID
+			}
+			for _, f := range update.Frames {
+				if firstRCID == "" && f.RCID != "" {
+					firstRCID = f.RCID
+				}
+				if len(f.GeneratedVideos) > 0 {
+					sawGeneratedVideo = true
+				}
+				if f.Done && !isAsyncVideoPlaceholderText(f.Text) && !videoToolActive {
+					sawFinalVideoReply = true
+				}
+			}
+		}
+		if onFrame != nil {
+			return onFrame(update)
+		}
+		return nil
+	}
+
+	tempFlag := temporaryFlagUsed(opts, prompt)
+	resp, err := runWebChannelTurn(ctx, WebChannelTurnParams{
+		StealthClient: sc,
+		ProofClient:   pc,
+		CookieHeader:  cookie,
+		Identity: webchannel.IdentityHeaders{
+			AuthUser:    authUser,
+			APIKey:      apiKey,
+			ServerToken: serverToken,
+		},
+		ClientUUID:      clientUUID,
+		BuildLabel:      bl,
+		Timezone:        tz,
+		Model:           opts.Model,
+		ThinkingLevel:   opts.ThinkingLevel,
+		Temporary:       tempFlag,
+		Language:        lang,
+		Metadata:        opts.Metadata,
+		Turn:            opts.Turn,
+		Files:           opts.Files,
+		DisableTools:    opts.DisableTools,
+		PersonalContext: opts.PersonalContext,
+		NoFrameTimeout:  opts.NoFrameTimeout,
+		RefreshProof:    opts.RefreshProof,
+		Prompt:          prompt,
+	}, wrappedOnFrame)
+	if err != nil {
+		var ue *transport.UpstreamError
+		if errors.As(err, &ue) && (ue.StatusCode == 401 || ue.StatusCode == 403) && ue.Code != "account_banned" && ue.Code != "cookie_owner_mismatch" {
+			ac.InvalidateAuth()
+		}
+		return nil, err
+	}
+	if asyncVideoCID != "" && !sawGeneratedVideo && !sawFinalVideoReply && at != "" {
+		if tempFlag {
+			retryOpts := opts
+			retryOpts.Temporary = false
+			retryRes, retryErr := ac.streamWebChannelLocked(ctx, sc, leasedCookie, prompt, retryOpts, onFrame)
+			if retryRes != nil && retryRes.CID != "" {
+				go ac.deleteConversationAsync(retryRes.CID)
+			}
+			return retryRes, retryErr
+		}
+		ridForPoll := lastRID
+		if ridForPoll == "" && resp != nil {
+			ridForPoll = resp.RID
+		}
+		polled, pollErr := ac.pollAsyncVideoGenerationLocked(ctx, sc, cookie, at, bl, fSid, lang, asyncVideoCID, ridForPoll, firstRCID)
+		if pollErr != nil {
+			if opts.Temporary {
+				go ac.deleteConversationAsync(asyncVideoCID)
+			}
+			return nil, pollErr
+		}
+		if polled != nil && len(polled.Frames) > 0 {
+			if resp != nil {
+				resp.FrameCount += len(polled.Frames)
+				resp.Empty = false
+			}
+			if onFrame != nil {
+				if cbErr := onFrame(polled); cbErr != nil && !errors.Is(cbErr, transport.ErrStopStreaming) {
+					if opts.Temporary {
+						go ac.deleteConversationAsync(asyncVideoCID)
+					}
+					return nil, cbErr
+				}
+			}
+		}
+		if opts.Temporary {
+			go ac.deleteConversationAsync(asyncVideoCID)
+		}
+	}
+	if resp != nil {
+		resp.BootstrapMs = bootstrapMs
+	}
+	return resp, nil
+}
+
 // PrewarmXSRF refreshes or verifies the account's SNlM0e token off the hot path.
 func (ac *AccountClient) PrewarmXSRF(ctx context.Context) error {
+	if ac.ExternalCookieOwner() {
+		if _, err := ac.syncCookiesFromBridge(ctx); err != nil {
+			return err
+		}
+	}
 	sess, err := ac.acquireSession(ctx)
 	if err != nil {
 		return err
@@ -1023,7 +1602,18 @@ func (ac *AccountClient) PrewarmXSRF(ctx context.Context) error {
 	at := ac.at
 	fromDisk := ac.fromDiskAT
 	bootAt := ac.bootstrappedAt
+	webchannelMode := ac.transportMode == "webchannel"
+	hasWCTokens := ac.pageAPIKey != "" && ac.serverToken != "" && (ac.bl != "" || ac.blOverride != "")
 	ac.mu.RUnlock()
+	if webchannelMode {
+		if hasWCTokens && !bootAt.IsZero() && time.Since(bootAt) < xsrfPrewarmAge {
+			return nil
+		}
+		if at != "" && ac.verifyTokensOnClient(ctx, sess.Client) && hasWCTokens {
+			return nil
+		}
+		return ac.bootstrapOnClient(ctx, sess.Client)
+	}
 	if at != "" && !fromDisk && !bootAt.IsZero() && time.Since(bootAt) < xsrfPrewarmAge {
 		return nil
 	}
@@ -1035,7 +1625,21 @@ func (ac *AccountClient) PrewarmXSRF(ctx context.Context) error {
 
 // RotateCookies runs the dual-path cookie rotation for this account and persists
 // any rotated cookies to disk and to the active session without blocking active generation leases.
+// When ExternalCookieOwner() is true, rotation is yielded to the external proof
+// bridge and cookies are synced via GET /cookies instead.
 func (ac *AccountClient) RotateCookies(ctx context.Context) (*cookies.RotateResult, error) {
+	if ac.ExternalCookieOwner() {
+		changed, err := ac.syncCookiesFromBridge(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &cookies.RotateResult{
+			Status:       200,
+			Rotated:      changed,
+			CookieHeader: ac.CookieHeader(),
+			NextInterval: 9 * time.Minute,
+		}, nil
+	}
 	sess, err := ac.acquireSession(ctx)
 	if err != nil {
 		return nil, err
@@ -1044,6 +1648,18 @@ func (ac *AccountClient) RotateCookies(ctx context.Context) (*cookies.RotateResu
 }
 
 func (ac *AccountClient) rotateOnClient(ctx context.Context, sc *transport.StealthClient) (*cookies.RotateResult, error) {
+	if ac.ExternalCookieOwner() {
+		changed, err := ac.syncCookiesFromBridge(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &cookies.RotateResult{
+			Status:       200,
+			Rotated:      changed,
+			CookieHeader: ac.CookieHeader(),
+			NextInterval: 9 * time.Minute,
+		}, nil
+	}
 	if ac.Rotator == nil {
 		ac.Rotator = cookies.NewRotator()
 	}
@@ -1266,6 +1882,94 @@ func registryModelNames(modelID, category, displayName, description string) (str
 	return modelName, aliases
 }
 
+func ensureLiveNeonAliases(models []ModelInfo) {
+	hasModel := func(name string) bool {
+		for _, m := range models {
+			if MatchesModel(m, name) {
+				return true
+			}
+		}
+		return false
+	}
+	addAliasIfMissing := func(idx int, alias string) {
+		if !hasModel(alias) && !slices.Contains(models[idx].Aliases, alias) {
+			models[idx].Aliases = append(models[idx].Aliases, alias)
+		}
+	}
+	carbonIdx := -1
+	neonIdx := -1
+	for i := range models {
+		name := strings.ToLower(strings.TrimSpace(models[i].ModelName))
+		switch name {
+		case "gemini-neon":
+			neonIdx = i
+			addAliasIfMissing(i, "gemini-4-neon")
+			addAliasIfMissing(i, "gemini-4-argon")
+		case "gemini-helium":
+			// Accounts whose live otAQ7b catalog uses Helium for the everyday tier
+			// should still accept clients pinned to gemini-4-hydrogen / gemini-hydrogen.
+			addAliasIfMissing(i, "gemini-4-hydrogen")
+			addAliasIfMissing(i, "gemini-hydrogen")
+		case "gemini-4-carbon", "gemini-carbon":
+			if carbonIdx < 0 {
+				carbonIdx = i
+			}
+		}
+	}
+	// Legacy clients pinned to gemini-3.1-pro keep working when Google replaces
+	// the Pro slot with Carbon or Neon in the live catalog.
+	if !hasModel("gemini-3.1-pro") {
+		if carbonIdx >= 0 {
+			addAliasIfMissing(carbonIdx, "gemini-3.1-pro")
+		} else if neonIdx >= 0 {
+			addAliasIfMissing(neonIdx, "gemini-3.1-pro")
+		}
+	}
+}
+
+func collectAltModelIDs(primaryID string, md []any, indices ...int) []string {
+	var out []string
+	seen := map[string]bool{primaryID: true}
+	for _, idx := range indices {
+		if idx < 0 || idx >= len(md) {
+			continue
+		}
+		arr, ok := md[idx].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range arr {
+			s, ok := item.(string)
+			if !ok {
+				continue
+			}
+			s = strings.TrimSpace(s)
+			if s == "" || seen[s] {
+				continue
+			}
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (ac *AccountClient) webChannelFallbackModelsResult() *AvailableModelsResult {
+	log.Printf("[gemini] WARNING: account %s has no SNlM0e in webchannel mode; falling back to WebChannelFallbackModels()", ac.ID)
+	models := WebChannelFallbackModels()
+	res := &AvailableModelsResult{
+		Status:        200,
+		Models:        models,
+		Capacity:      2,
+		CapacityField: 12,
+	}
+	ac.mu.Lock()
+	ac.modelsCache = res
+	ac.modelsCachedAt = time.Now()
+	ac.mu.Unlock()
+	return res
+}
+
 // AvailableModels queries the live otAQ7b RPC (`GET_USER_STATUS`), re-bootstrapping
 // on code 1016 if needed, and computes the account's live model catalog and capacity.
 func (ac *AccountClient) AvailableModels(ctx context.Context, force bool) (*AvailableModelsResult, error) {
@@ -1276,6 +1980,33 @@ func (ac *AccountClient) AvailableModels(ctx context.Context, force bool) (*Avai
 		ac.mu.RUnlock()
 		if cached != nil && len(cached.Models) > 0 && time.Since(cachedAt) < modelsTTL {
 			return cached, nil
+		}
+	}
+
+	if ac.ExternalCookieOwner() {
+		if _, err := ac.syncCookiesFromBridge(ctx); err != nil {
+			return nil, err
+		}
+	}
+
+	if ac.TransportMode() == "webchannel" {
+		ac.mu.RLock()
+		hasFreshAT := ac.at != "" && !ac.fromDiskAT && !ac.bootstrappedAt.IsZero() && time.Since(ac.bootstrappedAt) < xsrfTTL
+		ac.mu.RUnlock()
+		if !hasFreshAT {
+			sess, err := ac.acquireSession(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if err := ac.ensureWebChannelBootstrapped(ctx, sess.Client); err != nil {
+				return nil, err
+			}
+			ac.mu.RLock()
+			hasAT := ac.at != ""
+			ac.mu.RUnlock()
+			if !hasAT {
+				return ac.webChannelFallbackModelsResult(), nil
+			}
 		}
 	}
 
@@ -1292,6 +2023,14 @@ func (ac *AccountClient) AvailableModels(ctx context.Context, force bool) (*Avai
 		ac.InvalidateAuth()
 		if bErr := ac.Bootstrap(ctx); bErr != nil {
 			return nil, bErr
+		}
+		if ac.TransportMode() == "webchannel" {
+			ac.mu.RLock()
+			hasAT := ac.at != ""
+			ac.mu.RUnlock()
+			if !hasAT {
+				return ac.webChannelFallbackModelsResult(), nil
+			}
 		}
 		res, entries, err = ac.BatchExec(ctx, "otAQ7b", "[]")
 		if err != nil {
@@ -1402,11 +2141,14 @@ func (ac *AccountClient) AvailableModels(ctx context.Context, force bool) (*Avai
 			disp = modelID
 		}
 
+		altModelIDs := collectAltModelIDs(modelID, md, 5, 6)
+
 		models = append(models, ModelInfo{
 			ModelID:             modelID,
 			ModelName:           modelName,
 			DisplayName:         disp,
 			Aliases:             aliases,
+			AltModelIDs:         altModelIDs,
 			Description:         description,
 			Capacity:            capacity,
 			CapacityField:       capacityField,
@@ -1415,6 +2157,7 @@ func (ac *AccountClient) AvailableModels(ctx context.Context, force bool) (*Avai
 			ThinkingPolicyKnown: len(thinkingPolicy) > 0,
 		})
 	}
+	ensureLiveNeonAliases(models)
 
 	result := &AvailableModelsResult{
 		Status:        res.Status,
@@ -1436,6 +2179,11 @@ func (ac *AccountClient) AvailableModels(ctx context.Context, force bool) (*Avai
 
 // GetQuota queries the qpEbW RPC (`CHECK_GEMINI_QUOTA`) for both Flash and Pro/Advanced buckets.
 func (ac *AccountClient) GetQuota(ctx context.Context) []QuotaBucket {
+	if ac.ExternalCookieOwner() {
+		if _, err := ac.syncCookiesFromBridge(ctx); err != nil {
+			return nil
+		}
+	}
 	sess, err := ac.acquireSession(ctx)
 	if err != nil {
 		return nil

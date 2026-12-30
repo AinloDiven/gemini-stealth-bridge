@@ -102,16 +102,21 @@ func buildActionStatusPayload(action *gemini.ActionStatus) map[string]any {
 	if strings.Contains(template, "{tool_name_placeholder}") {
 		template = strings.TrimSpace(strings.ReplaceAll(template, "{tool_name_placeholder}", strings.TrimSpace(action.ToolTitle)))
 	}
+	plainTemplate := stripToolLogoPlaceholder(template)
 	if !strings.Contains(template, "{tool_logo_placeholder}") {
 		template = ""
 	}
 	mediaKind := ""
 	switch action.ToolID {
-	case "web_search":
+	case "web_search", "google":
 		sourceType = "web_search"
 		phase = "searching"
 		if progress == "" {
-			progress = toolProgress
+			if action.ToolID == "google" && strings.TrimSpace(action.BranchTitle) == "" && plainTemplate != "" {
+				progress = plainTemplate
+			} else {
+				progress = toolProgress
+			}
 		}
 	case "image_generation":
 		sourceType = "tool_progress"

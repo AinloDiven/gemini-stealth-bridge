@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/config"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/cookies"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/gemini"
+	"github.com/azrinaldi/gemini-stealth-bridge/internal/proof"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/transport"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/webui"
 )
@@ -256,6 +258,10 @@ func (s *Server) buildAdminConfigPayload() map[string]any {
 			"liveToolCalls":           cfg.LiveToolCalls,
 			"keepToolPreamble":        cfg.KeepToolPreamble,
 			"historyOffload":          cfg.HistoryOffload,
+			"transport":               cfg.EffectiveTransport("", ""),
+			"waaProofUrl":             strings.TrimRight(strings.TrimSpace(cfg.WaaProofURL), "/"),
+			"waaProofTokenSet":        strings.TrimSpace(cfg.WaaProofToken) != "",
+			"cookieOwner":             adminConfigCookieOwner(cfg.CookieOwner),
 		},
 		"sources": map[string]string{
 			"defaultThinking":         sourceOrDefault(sources, "BRIDGE_DEFAULT_THINKING"),
@@ -270,8 +276,29 @@ func (s *Server) buildAdminConfigPayload() map[string]any {
 			"liveToolCalls":           sourceOrDefault(sources, "BRIDGE_LIVE_TOOL_CALLS"),
 			"keepToolPreamble":        sourceOrDefault(sources, "BRIDGE_TOOL_PREAMBLE"),
 			"historyOffload":          sourceOrDefault(sources, "BRIDGE_HISTORY_OFFLOAD"),
+			"transport":               sourceOrDefault(sources, "BRIDGE_TRANSPORT"),
+			"waaProofUrl":             sourceOrDefault(sources, "BRIDGE_WAA_PROOF_URL"),
+			"waaProofTokenSet":        sourceOrDefault(sources, "BRIDGE_WAA_PROOF_TOKEN"),
+			"cookieOwner":             sourceOrDefault(sources, "BRIDGE_COOKIE_OWNER"),
 		},
 	}
+}
+
+func adminConfigCookieOwner(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "external", "gsb", "auto":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "auto"
+	}
+}
+
+func isValidHTTPOrHTTPSURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
 func sourceOrDefault(m map[string]string, key string) string {
@@ -529,6 +556,56 @@ func (s *Server) handleAdminPatchConfig(w http.ResponseWriter, body map[string]a
 		}
 	}
 
+	if raw, exists := body["transport"]; exists {
+		val := strings.ToLower(strings.TrimSpace(fmt.Sprint(raw)))
+		if val != "streamgenerate" && val != "webchannel" {
+			s.mu.Unlock()
+			sendJSON(w, http.StatusBadRequest, map[string]any{
+				"error": map[string]any{"message": fmt.Sprintf("invalid transport %q (expected streamgenerate or webchannel)", val), "type": "invalid_request_error"},
+			}, nil)
+			return
+		}
+		cfg.Transport = val
+		envUpdates["BRIDGE_TRANSPORT"] = val
+	}
+
+	if raw, exists := body["waaProofUrl"]; exists {
+		var val string
+		if raw != nil {
+			sVal, ok := raw.(string)
+			if !ok {
+				s.mu.Unlock()
+				sendJSON(w, http.StatusBadRequest, map[string]any{
+					"error": map[string]any{"message": "waaProofUrl must be a string", "type": "invalid_request_error"},
+				}, nil)
+				return
+			}
+			val = strings.TrimRight(strings.TrimSpace(sVal), "/")
+		}
+		if val != "" && !isValidHTTPOrHTTPSURL(val) {
+			s.mu.Unlock()
+			sendJSON(w, http.StatusBadRequest, map[string]any{
+				"error": map[string]any{"message": fmt.Sprintf("invalid waaProofUrl %q (expected http or https URL)", val), "type": "invalid_request_error"},
+			}, nil)
+			return
+		}
+		cfg.WaaProofURL = val
+		envUpdates["BRIDGE_WAA_PROOF_URL"] = val
+	}
+
+	if raw, exists := body["cookieOwner"]; exists {
+		val := strings.ToLower(strings.TrimSpace(fmt.Sprint(raw)))
+		if val != "auto" && val != "external" && val != "gsb" {
+			s.mu.Unlock()
+			sendJSON(w, http.StatusBadRequest, map[string]any{
+				"error": map[string]any{"message": fmt.Sprintf("invalid cookieOwner %q (expected auto, external, or gsb)", val), "type": "invalid_request_error"},
+			}, nil)
+			return
+		}
+		cfg.CookieOwner = val
+		envUpdates["BRIDGE_COOKIE_OWNER"] = val
+	}
+
 	persist, _ := body["persist"].(bool)
 	envPath := cfg.EnvFile
 	if envPath == "" && cfg.HomeDir != "" {
@@ -553,7 +630,13 @@ func (s *Server) handleAdminPatchConfig(w http.ResponseWriter, body map[string]a
 		}
 	}
 	s.cfgPtr.Store(&cfg)
+	liveAccts := append([]*AccountState(nil), s.accounts...)
 	s.mu.Unlock()
+
+	for _, a := range liveAccts {
+		s.applyTransportOptions(cfg, a)
+	}
+	s.ScheduleAccountTimers(s.now())
 
 	payload := s.buildAdminConfigPayload()
 	payload["persisted"] = persist
@@ -598,24 +681,75 @@ func (s *Server) handleAdminImportAccount(ctx context.Context, w http.ResponseWr
 		}, nil)
 		return
 	}
-	rawCookie, _ := body["cookie"].(string)
-	rawCookie = strings.TrimSpace(rawCookie)
-	if rawCookie == "" {
+	bodyTransport, _ := body["transport"].(string)
+	bodyTransport = strings.ToLower(strings.TrimSpace(bodyTransport))
+	if bodyTransport != "" && bodyTransport != "streamgenerate" && bodyTransport != "webchannel" {
 		sendJSON(w, http.StatusBadRequest, map[string]any{
 			"error": map[string]any{
-				"message": "cookie payload is required (paste a raw Cookie header or Cookie-Editor JSON array)",
+				"message": fmt.Sprintf("invalid transport %q (expected streamgenerate or webchannel)", bodyTransport),
+				"type":    "invalid_request_error",
+			},
+		}, nil)
+		return
+	}
+	bodyProofURL, _ := body["waaProofUrl"].(string)
+	bodyProofURL = strings.TrimRight(strings.TrimSpace(bodyProofURL), "/")
+	if bodyProofURL != "" && !isValidHTTPOrHTTPSURL(bodyProofURL) {
+		sendJSON(w, http.StatusBadRequest, map[string]any{
+			"error": map[string]any{
+				"message": fmt.Sprintf("invalid waaProofUrl %q (expected http or https URL)", bodyProofURL),
+				"type":    "invalid_request_error",
+			},
+		}, nil)
+		return
+	}
+	bodyCookieOwner, _ := body["cookieOwner"].(string)
+	bodyCookieOwner = strings.ToLower(strings.TrimSpace(bodyCookieOwner))
+	if bodyCookieOwner != "" && bodyCookieOwner != "auto" && bodyCookieOwner != "external" && bodyCookieOwner != "gsb" {
+		sendJSON(w, http.StatusBadRequest, map[string]any{
+			"error": map[string]any{
+				"message": fmt.Sprintf("invalid cookieOwner %q (expected auto, external, or gsb)", bodyCookieOwner),
 				"type":    "invalid_request_error",
 			},
 		}, nil)
 		return
 	}
 
-	hdr, _, err := cookies.ParseImportPayload(rawCookie)
-	if err != nil {
-		sendJSON(w, http.StatusBadRequest, map[string]any{
-			"error": map[string]any{"message": err.Error(), "type": "invalid_request_error"},
-		}, nil)
-		return
+	cfg := s.cfgSnapshot()
+	resolvedSeedProofURL := cfg.EffectiveWaaProofURL(acctID, bodyProofURL)
+
+	rawCookie, _ := body["cookie"].(string)
+	rawCookie = strings.TrimSpace(rawCookie)
+	var hdr string
+	seededFromBridge := false
+	if rawCookie == "" {
+		if resolvedSeedProofURL == "" {
+			sendJSON(w, http.StatusBadRequest, map[string]any{
+				"error": map[string]any{
+					"message": "cookie payload is required (paste a raw Cookie header or Cookie-Editor JSON array), or provide waaProofUrl to seed from an external proof bridge",
+					"type":    "invalid_request_error",
+				},
+			}, nil)
+			return
+		}
+		seedCtx, seedCancel := context.WithTimeout(ctx, 15*time.Second)
+		_, bridgeHdr, seedErr := proof.NewClient(resolvedSeedProofURL).Cookies(seedCtx)
+		seedCancel()
+		if seedErr != nil {
+			sendChatError(w, false, transport.NewUpstreamError("failed to seed cookies from proof bridge: "+seedErr.Error(), http.StatusServiceUnavailable, "proof_unavailable", nil, seedErr))
+			return
+		}
+		hdr = strings.TrimSpace(bridgeHdr)
+		seededFromBridge = true
+	} else {
+		var err error
+		hdr, _, err = cookies.ParseImportPayload(rawCookie)
+		if err != nil {
+			sendJSON(w, http.StatusBadRequest, map[string]any{
+				"error": map[string]any{"message": err.Error(), "type": "invalid_request_error"},
+			}, nil)
+			return
+		}
 	}
 	if cookies.ExtractSAPISID(hdr) == "" {
 		sendJSON(w, http.StatusBadRequest, map[string]any{
@@ -632,7 +766,6 @@ func (s *Server) handleAdminImportAccount(ctx context.Context, w http.ResponseWr
 	proxyURL, _ := body["proxyUrl"].(string)
 	proxyURL = strings.TrimSpace(proxyURL)
 
-	cfg := s.cfgSnapshot()
 	acctsDir := cfg.AccountsDir
 	locale := cfg.Locale
 	blOverride := cfg.BLOverride
@@ -656,10 +789,28 @@ func (s *Server) handleAdminImportAccount(ctx context.Context, w http.ResponseWr
 	stagePath := filepath.Join(stageDir, "account.json")
 	now := s.now().UTC()
 	nowISO := now.Format(time.RFC3339)
+	importedFrom := "web-ui"
+	profileID := "cookie-export"
+	if seededFromBridge {
+		importedFrom = "waa-bridge"
+		profileID = resolvedSeedProofURL
+	}
 	initialRec := cookies.CredentialFile{
 		Kind: "gemini-web", Name: filepath.Base(stageDir), Cookies: hdr,
-		CapturedAt: nowISO, RotatedAt: nowISO, ImportedFrom: "web-ui",
-		ProfileID: "cookie-export", AccountGroup: acctGroup, ProxyURL: proxyURL,
+		CapturedAt: nowISO, RotatedAt: nowISO, ImportedFrom: importedFrom,
+		ProfileID: profileID, AccountGroup: acctGroup, ProxyURL: proxyURL,
+		Transport: bodyTransport, WaaProofURL: bodyProofURL, CookieOwner: bodyCookieOwner,
+	}
+	if seededFromBridge {
+		if initialRec.Transport == "" {
+			initialRec.Transport = "webchannel"
+		}
+		if initialRec.WaaProofURL == "" {
+			initialRec.WaaProofURL = resolvedSeedProofURL
+		}
+		if initialRec.CookieOwner == "" {
+			initialRec.CookieOwner = "external"
+		}
 	}
 	if acctID != "" {
 		// Re-import into the same Google account slot; don't reuse stale auth tokens.
@@ -674,8 +825,20 @@ func (s *Server) handleAdminImportAccount(ctx context.Context, w http.ResponseWr
 				proxyURL = prev.ProxyURL
 				initialRec.ProxyURL = proxyURL
 			}
+			if initialRec.Transport == "" {
+				initialRec.Transport = prev.Transport
+			}
+			if initialRec.WaaProofURL == "" {
+				initialRec.WaaProofURL = prev.WaaProofURL
+			}
+			if initialRec.CookieOwner == "" {
+				initialRec.CookieOwner = prev.CookieOwner
+			}
 		}
 	}
+	effTransport := cfg.EffectiveTransport(acctID, initialRec.Transport)
+	effProofURL := cfg.EffectiveWaaProofURL(acctID, initialRec.WaaProofURL)
+	effOwner := cfg.EffectiveCookieOwner(initialRec.CookieOwner, effProofURL)
 	if _, err := cookies.SaveCredentialFile(stagePath, initialRec); err != nil {
 		sendChatError(w, false, fmt.Errorf("stage imported credentials: %w", err))
 		return
@@ -689,10 +852,29 @@ func (s *Server) handleAdminImportAccount(ctx context.Context, w http.ResponseWr
 			s.Rotator.Forget(initialRec.Name)
 		}
 	}()
-	ac.SetProvenance("web-ui", "cookie-export")
+	ac.SetProvenance(importedFrom, profileID)
 	ac.SetAuthUser(initialRec.AuthUser)
 	ac.SetRuntimeOptions(locale, blOverride, protoMode, acctGroup, proxyURL)
-	candidate := &AccountState{ID: acctID, FilePath: stagePath, Client: ac, AccountGroup: acctGroup, ProxyURL: proxyURL, CapturedAt: now}
+	if initialRec.Transport != "" || initialRec.WaaProofURL != "" || initialRec.CookieOwner != "" {
+		if ftc, ok := any(ac).(FileTransportConfigurable); ok {
+			ftc.SetFileTransportOptions(initialRec.Transport, initialRec.WaaProofURL, initialRec.CookieOwner)
+		}
+	}
+	ac.SetTransportOptions(effTransport, effProofURL, effOwner)
+	candidate := &AccountState{
+		ID:              acctID,
+		FilePath:        stagePath,
+		Client:          ac,
+		AccountGroup:    acctGroup,
+		ProxyURL:        proxyURL,
+		Transport:       effTransport,
+		WaaProofURL:     effProofURL,
+		CookieOwner:     effOwner,
+		fileTransport:   initialRec.Transport,
+		fileWaaProofURL: initialRec.WaaProofURL,
+		fileCookieOwner: initialRec.CookieOwner,
+		CapturedAt:      now,
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	err = s.probeSingleAccount(probeCtx, candidate)
 	if err != nil && probeCtx.Err() == nil && isTransientImportProbeError(err) {

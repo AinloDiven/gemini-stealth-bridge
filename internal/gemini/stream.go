@@ -71,6 +71,7 @@ type StreamOptions struct {
 	ProtocolMode    string // "bridge" | "web"
 	PersonalContext string // "auto" | "off" | "on"
 	FreshSocket     bool
+	RefreshProof    bool
 	// NoFrameTimeout bounds the wait for a candidate with content or a final
 	// status after HTTP 200 headers. New activity can extend the wait; repeated
 	// activity, empty candidates, and keepalive envelopes cannot.
@@ -99,11 +100,16 @@ type StreamResponse struct {
 	FrameCount       int
 }
 
-// UploadFile uploads a binary file or image to Google's content-push service
-// (with fallback to 2-step Scotrup resumable upload) and returns an UploadedFile.
+// UploadFile uploads a binary file or image to Google's Scotty resumable upload
+// / content-push service and returns an UploadedFile.
 func (ac *AccountClient) UploadFile(ctx context.Context, data []byte, filename, contentType string) (UploadedFile, error) {
 	if len(data) == 0 {
 		return UploadedFile{}, transport.NewUpstreamError("uploadFile requires a non-empty Buffer", 400, "invalid_request_error", nil, nil)
+	}
+	if ac.ExternalCookieOwner() {
+		if _, err := ac.syncCookiesFromBridge(ctx); err != nil {
+			return UploadedFile{}, err
+		}
 	}
 	sess, err := ac.acquireSession(ctx)
 	if err != nil {
@@ -111,6 +117,11 @@ func (ac *AccountClient) UploadFile(ctx context.Context, data []byte, filename, 
 	}
 	var uploaded UploadedFile
 	err = sess.Lease(ctx, func(_ string) error {
+		if ac.TransportMode() == "webchannel" {
+			if bErr := ac.ensureWebChannelBootstrapped(ctx, sess.Client); bErr != nil {
+				return bErr
+			}
+		}
 		var uErr error
 		uploaded, uErr = ac.uploadFileLocked(ctx, sess.Client, data, filename, contentType)
 		return uErr
@@ -131,125 +142,169 @@ func (ac *AccountClient) uploadFileLocked(ctx context.Context, sc *transport.Ste
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	ac.mu.RLock()
-	pushID := ac.pushID
-	pctx := ac.pctx
-	cookie := ac.cookieHeader
-	authUser := ac.authUser
-	startGen := ac.cookieGen.Load()
-	ac.mu.RUnlock()
-	if pushID == "" {
-		pushID = defaultPushID
-	}
 
-	var randHex [8]byte
-	_, _ = rand.Read(randHex[:])
-	boundary := "----GeminiBridgeUpload" + hex.EncodeToString(randHex[:])
-
-	var body bytes.Buffer
-	fmt.Fprintf(&body, "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\nContent-Type: %s\r\n\r\n", boundary, safeName, contentType)
-	body.Write(data)
-	fmt.Fprintf(&body, "\r\n--%s--\r\n", boundary)
-
-	res, err := sc.Do(ctx, transport.RequestOptions{
-		Method: "POST",
-		URL:    "https://content-push.googleapis.com/upload",
-		Kind:   transport.ReqKindCORS,
-		Headers: map[string]string{
-			"cookie":         cookie,
-			"origin":         Origin,
-			"referer":        Origin + "/",
-			"sec-fetch-site": "cross-site",
-			"x-tenant-id":    defaultTenant,
-			"push-id":        pushID,
-			"content-type":   "multipart/form-data; boundary=" + boundary,
-		},
-		Body:    body.Bytes(),
-		Timeout: 60 * time.Second,
-	})
-	if err == nil {
-		ac.absorbAndPersistCookiesWithGen(res.SetCookies, startGen, true)
-		trimmed := strings.TrimSpace(res.Body)
-		if res.Status == 200 && strings.HasPrefix(trimmed, "/") {
-			return UploadedFile{Path: trimmed, Filename: safeName, MimeType: contentType}, nil
+	uploadViaContentPush := func() (UploadedFile, *transport.Response, error) {
+		ac.mu.RLock()
+		pushID := ac.pushID
+		cookie := ac.cookieHeader
+		startGen := ac.cookieGen.Load()
+		ac.mu.RUnlock()
+		if pushID == "" {
+			pushID = defaultPushID
 		}
+
+		var randHex [8]byte
+		_, _ = rand.Read(randHex[:])
+		boundary := "----GeminiBridgeUpload" + hex.EncodeToString(randHex[:])
+
+		var body bytes.Buffer
+		fmt.Fprintf(&body, "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\nContent-Type: %s\r\n\r\n", boundary, safeName, contentType)
+		body.Write(data)
+		fmt.Fprintf(&body, "\r\n--%s--\r\n", boundary)
+
+		res, err := sc.Do(ctx, transport.RequestOptions{
+			Method: "POST",
+			URL:    "https://content-push.googleapis.com/upload",
+			Kind:   transport.ReqKindCORS,
+			Headers: map[string]string{
+				"cookie":         cookie,
+				"origin":         Origin,
+				"referer":        Origin + "/",
+				"sec-fetch-site": "cross-site",
+				"x-tenant-id":    defaultTenant,
+				"push-id":        pushID,
+				"content-type":   "multipart/form-data; boundary=" + boundary,
+			},
+			Body:    body.Bytes(),
+			Timeout: 60 * time.Second,
+		})
+		if err == nil {
+			ac.absorbAndPersistCookiesWithGen(res.SetCookies, startGen, true)
+			trimmed := strings.TrimSpace(res.Body)
+			if res.Status == 200 && strings.HasPrefix(trimmed, "/") {
+				return UploadedFile{Path: trimmed, Filename: safeName, MimeType: contentType}, res, nil
+			}
+		}
+		return UploadedFile{}, res, err
 	}
 
-	// Fallback path: 2-step Scotrup resumable upload via push.clients6.google.com/upload/
-	ac.mu.RLock()
-	cookie = ac.cookieHeader
-	startGen = ac.cookieGen.Load()
-	ac.mu.RUnlock()
-	initHeaders := map[string]string{
-		"cookie":                              cookie,
-		"origin":                              Origin,
-		"referer":                             Origin + "/",
-		"sec-fetch-site":                      "same-site",
-		"x-tenant-id":                         defaultTenant,
-		"push-id":                             pushID,
-		"x-goog-upload-command":               "start",
-		"x-goog-upload-protocol":              "resumable",
-		"x-goog-upload-header-content-length": strconv.Itoa(len(data)),
-		"x-goog-upload-header-content-type":   contentType,
-		"content-type":                        "application/x-www-form-urlencoded;charset=UTF-8",
-	}
-	if pctx != "" {
-		initHeaders["x-client-pctx"] = pctx
-	}
-	initURL := "https://push.clients6.google.com/upload/"
-	if authUser > 0 {
-		initURL += "?authuser=" + strconv.Itoa(authUser)
-	}
-	initRes, initErr := sc.Do(ctx, transport.RequestOptions{
-		Method:  "POST",
-		URL:     initURL,
-		Kind:    transport.ReqKindCORS,
-		Headers: initHeaders,
-		Body:    []byte("File name: " + safeName),
-		Timeout: 30 * time.Second,
-	})
-	if initErr == nil {
+	uploadViaScotty := func() (UploadedFile, *transport.Response, error) {
+		ac.mu.RLock()
+		pushID := ac.pushID
+		pctx := ac.pctx
+		cookie := ac.cookieHeader
+		authUser := ac.authUser
+		startGen := ac.cookieGen.Load()
+		ac.mu.RUnlock()
+		if pushID == "" {
+			pushID = defaultPushID
+		}
+		initHeaders := map[string]string{
+			"cookie":                              cookie,
+			"origin":                              Origin,
+			"referer":                             Origin + "/",
+			"sec-fetch-site":                      "same-site",
+			"x-tenant-id":                         defaultTenant,
+			"push-id":                             pushID,
+			"x-goog-upload-command":               "start",
+			"x-goog-upload-protocol":              "resumable",
+			"x-goog-upload-header-content-length": strconv.Itoa(len(data)),
+			"x-goog-upload-header-content-type":   contentType,
+			"content-type":                        "application/x-www-form-urlencoded;charset=UTF-8",
+		}
+		if pctx != "" {
+			initHeaders["x-client-pctx"] = pctx
+		}
+		initURL := "https://push.clients6.google.com/upload/"
+		if authUser > 0 {
+			initURL += "?authuser=" + strconv.Itoa(authUser)
+		}
+		initRes, initErr := sc.Do(ctx, transport.RequestOptions{
+			Method:  "POST",
+			URL:     initURL,
+			Kind:    transport.ReqKindCORS,
+			Headers: initHeaders,
+			Body:    []byte("File name: " + safeName),
+			Timeout: 30 * time.Second,
+		})
+		if initErr != nil {
+			return UploadedFile{}, nil, initErr
+		}
 		ac.absorbAndPersistCookiesWithGen(initRes.SetCookies, startGen, true)
 		uploadURL := initRes.Headers["x-goog-upload-url"]
-		if initRes.Status == 200 && uploadURL != "" {
-			ac.mu.RLock()
-			cookie = ac.cookieHeader
-			startGen = ac.cookieGen.Load()
-			ac.mu.RUnlock()
-			putHeaders := map[string]string{
-				"cookie":                cookie,
-				"origin":                Origin,
-				"referer":               Origin + "/",
-				"sec-fetch-site":        "same-site",
-				"x-tenant-id":           defaultTenant,
-				"push-id":               pushID,
-				"x-goog-upload-command": "upload, finalize",
-				"x-goog-upload-offset":  "0",
-				"content-type":          contentType,
-			}
-			if pctx != "" {
-				putHeaders["x-client-pctx"] = pctx
-			}
-			putRes, putErr := sc.Do(ctx, transport.RequestOptions{
-				Method:  "POST",
-				URL:     uploadURL,
-				Kind:    transport.ReqKindCORS,
-				Headers: putHeaders,
-				Body:    data,
-				Timeout: 60 * time.Second,
-			})
-			if putErr == nil {
-				ac.absorbAndPersistCookiesWithGen(putRes.SetCookies, startGen, true)
-				trimmed := strings.TrimSpace(putRes.Body)
-				if putRes.Status == 200 && strings.HasPrefix(trimmed, "/") {
-					return UploadedFile{Path: trimmed, Filename: safeName, MimeType: contentType}, nil
-				}
-			}
+		if initRes.Status != 200 || uploadURL == "" {
+			return UploadedFile{}, initRes, nil
+		}
+		ac.mu.RLock()
+		cookie = ac.cookieHeader
+		startGen = ac.cookieGen.Load()
+		ac.mu.RUnlock()
+		putHeaders := map[string]string{
+			"cookie":                cookie,
+			"origin":                Origin,
+			"referer":               Origin + "/",
+			"sec-fetch-site":        "same-site",
+			"x-tenant-id":           defaultTenant,
+			"push-id":               pushID,
+			"x-goog-upload-command": "upload, finalize",
+			"x-goog-upload-offset":  "0",
+			"content-type":          contentType,
+		}
+		if pctx != "" {
+			putHeaders["x-client-pctx"] = pctx
+		}
+		putRes, putErr := sc.Do(ctx, transport.RequestOptions{
+			Method:  "POST",
+			URL:     uploadURL,
+			Kind:    transport.ReqKindCORS,
+			Headers: putHeaders,
+			Body:    data,
+			Timeout: 60 * time.Second,
+		})
+		if putErr != nil {
+			return UploadedFile{}, nil, putErr
+		}
+		ac.absorbAndPersistCookiesWithGen(putRes.SetCookies, startGen, true)
+		trimmed := strings.TrimSpace(putRes.Body)
+		if putRes.Status == 200 && strings.HasPrefix(trimmed, "/") {
+			return UploadedFile{Path: trimmed, Filename: safeName, MimeType: contentType}, putRes, nil
+		}
+		return UploadedFile{}, putRes, nil
+	}
+
+	var (
+		res *transport.Response
+		err error
+	)
+	if ac.TransportMode() == "webchannel" {
+		if f, r, e := uploadViaScotty(); e == nil && f.Path != "" {
+			return f, nil
+		} else {
+			res, err = r, e
+		}
+		if f, r, e := uploadViaContentPush(); e == nil && f.Path != "" {
+			return f, nil
+		} else if r != nil || err == nil {
+			res, err = r, e
+		}
+	} else {
+		if f, r, e := uploadViaContentPush(); e == nil && f.Path != "" {
+			return f, nil
+		} else {
+			res, err = r, e
+		}
+		if f, r, e := uploadViaScotty(); e == nil && f.Path != "" {
+			return f, nil
+		} else if res == nil && (r != nil || e != nil) {
+			res, err = r, e
 		}
 	}
 
 	if err != nil {
 		return UploadedFile{}, err
+	}
+	if res == nil {
+		return UploadedFile{}, transport.NewUpstreamError("file upload failed without upstream response", 502, "upstream_upload_error", nil, nil)
 	}
 	status := 502
 	code := "upstream_upload_error"
@@ -399,14 +454,19 @@ func (ac *AccountClient) BuildInnerRequest(prompt string, opts StreamOptions) (i
 	return string(b), uuidVal, modelHeader
 }
 
-// StreamGenerateLive executes a live StreamGenerate request over the account's
-// multiplexed HTTP/2 session, invoking onFrame as lines arrive.
+// StreamGenerateLive executes a live StreamGenerate (or WebChannel processSession)
+// request over the account's multiplexed HTTP/2 session, invoking onFrame as lines arrive.
 func (ac *AccountClient) StreamGenerateLive(
 	ctx context.Context,
 	prompt string,
 	opts StreamOptions,
 	onFrame func(update *LineParseResult) error,
 ) (*StreamResponse, error) {
+	if ac.ExternalCookieOwner() {
+		if _, err := ac.syncCookiesFromBridge(ctx); err != nil {
+			return nil, err
+		}
+	}
 	sess, err := ac.acquireSession(ctx)
 	if err != nil {
 		return nil, err
@@ -415,7 +475,11 @@ func (ac *AccountClient) StreamGenerateLive(
 	var result *StreamResponse
 	err = sess.RunStream(ctx, func(leasedCookie string) error {
 		var runErr error
-		result, runErr = ac.streamGenerateLocked(ctx, sess.Client, leasedCookie, prompt, opts, onFrame)
+		if ac.TransportMode() == "webchannel" {
+			result, runErr = ac.streamWebChannelLocked(ctx, sess.Client, leasedCookie, prompt, opts, onFrame)
+		} else {
+			result, runErr = ac.streamGenerateLocked(ctx, sess.Client, leasedCookie, prompt, opts, onFrame)
+		}
 		return runErr
 	})
 	return result, err
