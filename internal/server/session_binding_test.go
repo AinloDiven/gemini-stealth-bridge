@@ -434,6 +434,7 @@ func TestBoundSingleTurnRetryDoesNotForkBlankConversation(t *testing.T) {
 	srv, acct := newTestHarness(false, true)
 	calls := 0
 	var retryCID string
+	var retryFreshSocket bool
 	acct.Client = &mockUpstream{
 		streamFn: func(ctx context.Context, p string, opts gemini.StreamOptions, onFrame func(*gemini.LineParseResult) error) (*gemini.StreamResponse, error) {
 			calls++
@@ -441,11 +442,12 @@ func TestBoundSingleTurnRetryDoesNotForkBlankConversation(t *testing.T) {
 			case 1:
 				return emitSingleTurn("c_bound", "r_1", "rc_1", "ctx_1", "turn 1 ok")(ctx, p, opts, onFrame)
 			case 2:
-				return nil, transport.NewUpstreamError("upstream stalled", 504, "upstream_stalled", nil, nil)
+				return nil, transport.NewUpstreamError("upstream HTTPS first-byte timeout", 504, "upstream_connect_timeout", nil, nil)
 			default:
 				if len(opts.Metadata) > 0 {
 					retryCID, _ = opts.Metadata[0].(string)
 				}
+				retryFreshSocket = opts.FreshSocket
 				return emitSingleTurn("c_bound", "r_2", "rc_2", "ctx_2", "recovered in same thread")(ctx, p, opts, onFrame)
 			}
 		},
@@ -463,9 +465,85 @@ func TestBoundSingleTurnRetryDoesNotForkBlankConversation(t *testing.T) {
 		"messages": []any{map[string]any{"role": "user", "content": "continue"}},
 	})
 	if w2.Code != 200 {
-		t.Fatalf("expected turn 2 retry to succeed, got %d: %s", w2.Code, w2.Body.String())
+		t.Fatalf("expected turn 2 connect-timeout retry to succeed, got %d: %s", w2.Code, w2.Body.String())
 	}
-	if retryCID != "c_bound" {
-		t.Fatalf("expected single-turn bound retry to keep CID c_bound, got %q", retryCID)
+	if retryCID != "c_bound" || !retryFreshSocket {
+		t.Fatalf("expected single-turn bound retry to keep CID c_bound with FreshSocket=true, got cid=%q fresh=%v", retryCID, retryFreshSocket)
+	}
+}
+
+func TestBoundSingleTurnStallDoesNotMaskWithSameThreadRetry(t *testing.T) {
+	srv, acct := newTestHarness(false, true)
+	turn2Calls := 0
+	calls := 0
+	acct.Client = &mockUpstream{
+		streamFn: func(ctx context.Context, p string, opts gemini.StreamOptions, onFrame func(*gemini.LineParseResult) error) (*gemini.StreamResponse, error) {
+			calls++
+			if calls == 1 {
+				return emitSingleTurn("c_bound_stall", "r_1", "rc_1", "ctx_1", "turn 1 ok")(ctx, p, opts, onFrame)
+			}
+			turn2Calls++
+			return nil, transport.NewUpstreamError("upstream stalled", 504, "upstream_stalled", nil, nil)
+		},
+	}
+
+	if w := postChatWithSession(t, srv, "audit", "tg_bound_stall", map[string]any{
+		"model":    testModel.ModelName,
+		"messages": []any{map[string]any{"role": "user", "content": "turn 1"}},
+	}); w.Code != 200 {
+		t.Fatalf("turn 1 failed: %d", w.Code)
+	}
+
+	w2 := postChatWithSession(t, srv, "audit", "tg_bound_stall", map[string]any{
+		"model":    testModel.ModelName,
+		"messages": []any{map[string]any{"role": "user", "content": "turn 2"}},
+	})
+	if w2.Code != 504 {
+		t.Fatalf("expected 504 on stalled bound thread without masking retry, got %d: %s", w2.Code, w2.Body.String())
+	}
+	if turn2Calls != 1 {
+		t.Fatalf("expected exactly 1 attempt on stalled bound thread, got %d", turn2Calls)
+	}
+	key := sessionBindingKey(AuthScope{OK: true, Token: "audit", AccountID: "acct"}, "tg_bound_stall")
+	if b := srv.getSessionBinding(key); b == nil || b.FailCount != 1 {
+		t.Fatalf("expected binding preserved with FailCount=1, got %+v", b)
+	}
+}
+
+func TestBoundSingleTurnFailedRetriesIncrementFailCountOnce(t *testing.T) {
+	srv, acct := newTestHarness(false, true)
+	turn2Calls := 0
+	calls := 0
+	acct.Client = &mockUpstream{
+		streamFn: func(ctx context.Context, p string, opts gemini.StreamOptions, onFrame func(*gemini.LineParseResult) error) (*gemini.StreamResponse, error) {
+			calls++
+			if calls == 1 {
+				return emitSingleTurn("c_bound_once", "r_1", "rc_1", "ctx_1", "turn 1 ok")(ctx, p, opts, onFrame)
+			}
+			turn2Calls++
+			return nil, transport.NewUpstreamError("upstream ended early", 502, "incomplete_upstream_response", nil, nil)
+		},
+	}
+
+	if w := postChatWithSession(t, srv, "public", "tg_bound_once", map[string]any{
+		"model":    testModel.ModelName,
+		"messages": []any{map[string]any{"role": "user", "content": "turn 1"}},
+	}); w.Code != 200 {
+		t.Fatalf("turn 1 failed: %d", w.Code)
+	}
+
+	w2 := postChatWithSession(t, srv, "public", "tg_bound_once", map[string]any{
+		"model":    testModel.ModelName,
+		"messages": []any{map[string]any{"role": "user", "content": "turn 2"}},
+	})
+	if w2.Code != 502 {
+		t.Fatalf("expected 502 after bounded transport retry, got %d: %s", w2.Code, w2.Body.String())
+	}
+	if turn2Calls != 2 {
+		t.Fatalf("expected at most 1 same-account retry (2 attempts total) on bound thread, got %d", turn2Calls)
+	}
+	key := sessionBindingKey(AuthScope{OK: true, Token: "public", Pool: true}, "tg_bound_once")
+	if b := srv.getSessionBinding(key); b == nil || b.FailCount != 1 {
+		t.Fatalf("expected FailCount=1 for single failed request (not inflated by retry), got %+v", b)
 	}
 }

@@ -390,6 +390,8 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 	triedAccounts := map[string]bool{account.ID: true}
 	var stallTracker requestStallTracker
 	errorReplyRetried := false
+	boundSameAccountRetried := false
+	bindingErrorRecorded := false
 	freshSocketNext := false
 	rebootstrapNext := false
 	refreshProofNext := false
@@ -804,8 +806,16 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 					s.deleteSessionCache(cacheKey)
 					cacheKey = ""
 				}
-				if bindKey != "" && s.handleSessionBindingError(bindKey, errCode, errStatus) {
-					keepBoundThread = false
+				// Evict an explicit session binding immediately only on hard 4xx
+				// thread rejections (400/404/410); transient failures are counted once
+				// when the entire request fails, so internal retries cannot inflate
+				// FailCount and wipe a long-lived binding in a single turn.
+				if bindKey != "" && errCode == "upstream_http_error" &&
+					(errStatus == http.StatusBadRequest || errStatus == http.StatusNotFound || errStatus == http.StatusGone) {
+					bindingErrorRecorded = true
+					if s.handleSessionBindingError(bindKey, errCode, errStatus) {
+						keepBoundThread = false
+					}
 				}
 			}
 
@@ -834,7 +844,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 				errCode == "session_busy" ||
 				errCode == "upstream_auth_error" ||
 				errCode == "auth_redirect" ||
-				(len(opts.Metadata) > 0 && (errCode == "upstream_stalled" || errCode == "upstream_timeout")) ||
+				(len(opts.Metadata) > 0 && !keepBoundThread && (errCode == "upstream_stalled" || errCode == "upstream_timeout")) ||
 				(scope.AccountID == "" && (errCode == "account_disabled" ||
 					errCode == "model_substitution" ||
 					errCode == "model_label_mismatch" ||
@@ -929,18 +939,27 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 						}
 					}
 					if !switched {
-						freshSocketNext = true
-						rebootstrapNext = true
+						if keepBoundThread && boundSameAccountRetried {
+							// Cap same-account retries on bound sessions to 1.
+						} else {
+							if keepBoundThread {
+								boundSameAccountRetried = true
+							}
+							freshSocketNext = true
+							rebootstrapNext = true
+							continue
+						}
+					} else {
+						continue
 					}
-					continue
 				}
 				if errCode == "upstream_connect_timeout" ||
 					errCode == "upstream_stalled" ||
 					errCode == "upstream_timeout" {
-					lastRetryReason = errCode
 					if !stallTracker.poisoned {
 						if scope.AccountID == "" {
 							if nextAcct, nextModel := s.pickFallbackAccountForAttachments(accts, triedAccounts, originGroup, requested, hasher, len(fullAttachmentParts) > 0); nextAcct != nil && nextModel != nil {
+								lastRetryReason = errCode
 								triedAccounts[nextAcct.ID] = true
 								assignAccount(nextAcct, nextModel)
 								opts.Metadata = nil
@@ -950,12 +969,30 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 								continue
 							}
 						}
-						if len(opts.Metadata) > 0 {
-							// The continuation itself stalled; retry once as a fresh
-							// conversation unless this is a single-turn bound session.
-							if !keepBoundThread {
-								opts.Metadata = nil
+						if errCode == "upstream_connect_timeout" {
+							// Pre-commit connect/header timeout: nothing reached Google's
+							// model, so one clean-socket retry is safe and preserves a
+							// bound conversation.
+							if !keepBoundThread || !boundSameAccountRetried {
+								lastRetryReason = errCode
+								if keepBoundThread {
+									boundSameAccountRetried = true
+								}
+								freshSocketNext = true
+								opts.Files = nil
+								curPrompt = fullPrompt
+								attachmentParts = fullAttachmentParts
+								continue
 							}
+						} else if len(opts.Metadata) > 0 && !keepBoundThread {
+							// Implicit cache continuation stalled: drop stale metadata and
+							// retry once as a fresh conversation using the full history.
+							// Explicit bound sessions (keepBoundThread) do NOT retry stalls
+							// into the same cloud thread, avoiding duplicate zombie turns
+							// and masking the underlying upstream stall.
+							lastRetryReason = errCode
+							freshSocketNext = true
+							opts.Metadata = nil
 							opts.Files = nil
 							curPrompt = fullPrompt
 							attachmentParts = fullAttachmentParts
@@ -966,9 +1003,9 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 				if errCode == "upstream_degraded" || errCode == "upstream_transient" {
 					// Prefer another eligible account for a temporary upstream failure.
 					// Pinned requests retry without crossing their account boundary.
-					lastRetryReason = errCode
 					if scope.AccountID == "" {
 						if nextAcct, nextModel := s.pickFallbackAccountForAttachments(accts, triedAccounts, originGroup, requested, hasher, len(fullAttachmentParts) > 0); nextAcct != nil && nextModel != nil {
+							lastRetryReason = errCode
 							triedAccounts[nextAcct.ID] = true
 							assignAccount(nextAcct, nextModel)
 							opts.Metadata = nil
@@ -978,15 +1015,21 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 							continue
 						}
 					}
-					freshSocketNext = errCode == "upstream_degraded"
-					rebootstrapNext = freshSocketNext
-					if !keepBoundThread {
-						opts.Metadata = nil
+					if !keepBoundThread || !boundSameAccountRetried {
+						lastRetryReason = errCode
+						if keepBoundThread {
+							boundSameAccountRetried = true
+						}
+						freshSocketNext = errCode == "upstream_degraded"
+						rebootstrapNext = freshSocketNext
+						if !keepBoundThread {
+							opts.Metadata = nil
+						}
+						opts.Files = nil
+						curPrompt = fullPrompt
+						attachmentParts = fullAttachmentParts
+						continue
 					}
-					opts.Files = nil
-					curPrompt = fullPrompt
-					attachmentParts = fullAttachmentParts
-					continue
 				}
 				if errCode == "model_identity_unknown" || errCode == "model_identity_conflict" ||
 					errCode == "model_label_mismatch" {
@@ -1038,9 +1081,9 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 					errCode == "upstream_parse_error" ||
 					errCode == "incomplete_upstream_response" ||
 					errCode == "tool_call_error" {
-					lastRetryReason = errCode
 					if errCode != "tool_call_error" && scope.AccountID == "" {
 						if nextAcct, nextModel := s.pickFallbackAccountForAttachments(accts, triedAccounts, originGroup, requested, hasher, len(fullAttachmentParts) > 0); nextAcct != nil && nextModel != nil {
+							lastRetryReason = errCode
 							triedAccounts[nextAcct.ID] = true
 							assignAccount(nextAcct, nextModel)
 							opts.Metadata = nil
@@ -1050,20 +1093,26 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 							continue
 						}
 					}
-					if errCode != "tool_call_error" {
-						freshSocketNext = true
-						rebootstrapNext = true
+					if errCode == "tool_call_error" || !keepBoundThread || !boundSameAccountRetried {
+						lastRetryReason = errCode
+						if errCode != "tool_call_error" {
+							if keepBoundThread {
+								boundSameAccountRetried = true
+							}
+							freshSocketNext = true
+							rebootstrapNext = true
+						}
+						if !keepBoundThread {
+							opts.Metadata = nil
+						}
+						opts.Files = nil
+						curPrompt = fullPrompt
+						if errCode == "tool_call_error" {
+							curPrompt = appendToolErrorCorrection(fullPrompt, runCheck.Error())
+						}
+						attachmentParts = fullAttachmentParts
+						continue
 					}
-					if !keepBoundThread {
-						opts.Metadata = nil
-					}
-					opts.Files = nil
-					curPrompt = fullPrompt
-					if errCode == "tool_call_error" {
-						curPrompt = appendToolErrorCorrection(fullPrompt, runCheck.Error())
-					}
-					attachmentParts = fullAttachmentParts
-					continue
 				}
 				if errCode == "upstream_error_reply" {
 					// §11.6: Soft block: at most 1 retry on the SAME account without failover or GetQuota
@@ -1100,29 +1149,46 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 					}
 				}
 				if errCode == "empty_upstream_response" {
-					lastRetryReason = errCode
-					refreshProofNext = true
-					wasCachedContinuation := len(opts.Metadata) > 0
-					if !keepBoundThread {
-						opts.Metadata = nil
-					}
-					opts.Files = nil
 					switched := false
+					wasCachedContinuation := len(opts.Metadata) > 0
 					if !wasCachedContinuation && scope.AccountID == "" {
 						if nextAcct, nextModel := s.pickFallbackAccountForAttachments(accts, triedAccounts, originGroup, requested, hasher, len(fullAttachmentParts) > 0); nextAcct != nil && nextModel != nil {
+							lastRetryReason = errCode
+							refreshProofNext = true
 							triedAccounts[nextAcct.ID] = true
 							assignAccount(nextAcct, nextModel)
+							opts.Metadata = nil
+							opts.Files = nil
+							curPrompt = fullPrompt
+							attachmentParts = fullAttachmentParts
 							switched = true
 						}
 					}
-					if !switched {
+					if switched {
+						continue
+					}
+					if !keepBoundThread || !boundSameAccountRetried {
+						lastRetryReason = errCode
+						refreshProofNext = true
+						if keepBoundThread {
+							boundSameAccountRetried = true
+						}
+						if !keepBoundThread {
+							opts.Metadata = nil
+						}
+						opts.Files = nil
 						freshSocketNext = true
 						rebootstrapNext = true
+						curPrompt = fullPrompt
+						attachmentParts = fullAttachmentParts
+						continue
 					}
-					curPrompt = fullPrompt
-					attachmentParts = fullAttachmentParts
-					continue
 				}
+			}
+
+			if len(opts.Metadata) > 0 && !mediaToolUsed && bindKey != "" && !bindingErrorRecorded {
+				bindingErrorRecorded = true
+				s.handleSessionBindingError(bindKey, errCode, errStatus)
 			}
 
 			stopGrace()

@@ -1326,7 +1326,7 @@ func TestRunWebChannelTurnStopsReopenOnChannelCloseOrEmptyEOF(t *testing.T) {
 	})
 }
 
-func TestWebChannelWaitsForConfigAckAndSplitsInitialStallTimeout(t *testing.T) {
+func TestWebChannelHandshakeWatchdogAndTrace(t *testing.T) {
 	proofSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/proof" {
 			_ = json.NewEncoder(w).Encode(proof.Proof{Proof: "!p_ack", Salt: "0123456789abcdef0123456789abcdef", Text: "hi"})
@@ -1404,25 +1404,45 @@ func TestWebChannelWaitsForConfigAckAndSplitsInitialStallTimeout(t *testing.T) {
 		}
 	})
 
-	t.Run("initial_blackhole_expires_at_initial_timeout_not_full_noFrameTimeout", func(t *testing.T) {
-		origInit := webChannelInitialFrameTimeout
-		origAck := webChannelConfigAckWaitFresh
-		webChannelInitialFrameTimeout = 180 * time.Millisecond
-		webChannelConfigAckWaitFresh = 40 * time.Millisecond
-		t.Cleanup(func() {
-			webChannelInitialFrameTimeout = origInit
-			webChannelConfigAckWaitFresh = origAck
-		})
+	t.Run("cid_and_rid_echo_do_not_reset_watchdog", func(t *testing.T) {
+		origAck := webChannelConfigAckWait
+		webChannelConfigAckWait = 50 * time.Millisecond
+		t.Cleanup(func() { webChannelConfigAckWait = origAck })
+
+		cidOnly := base64.StdEncoding.EncodeToString(encodeTestWebChannelPayload("c_echo", "", "", "", "", "", "", "", "", 0, false, nil))
+		ridOnly := base64.StdEncoding.EncodeToString(encodeTestWebChannelPayload("c_echo", "r_echo", "", "", "", "", "", "", "", 0, false, nil))
+		pr, pw := io.Pipe()
 
 		sc, _ := transport.NewStealthClient(transport.ClientConfig{
 			CustomDoer: &wcStubDoer{fn: func(req *fhttp.Request) (*fhttp.Response, error) {
 				q := req.URL.Query()
 				switch {
 				case q.Get("CVER") == "22":
-					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{"X-Http-Session-Id": []string{"GBH"}}, Body: io.NopCloser(strings.NewReader(wrapWebChannelFrame(0, "c", "SBH")))}, nil
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{"X-Http-Session-Id": []string{"GECHO"}}, Body: io.NopCloser(strings.NewReader(wrapWebChannelFrame(0, "c", "SECHO")))}, nil
 				case q.Get("TYPE") == "xmlhttp":
-					// Headers 200 OK arrive immediately, then silence forever (0 candidate/activity frames).
-					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(&blockingBodyReader{ctx: req.Context()})}, nil
+					go func() {
+						_, _ = pw.Write([]byte(wrapWebChannelFrame(1, "noop") + wrapWebChannelFrame(2, "CgA=")))
+						// Keep sending CID/RID-only echoes every 60ms; if they mistakenly
+						// reset the 180ms watchdog, the stream would hang past 500ms!
+						ticker := time.NewTicker(60 * time.Millisecond)
+						defer ticker.Stop()
+						aid := int64(3)
+						for {
+							select {
+							case <-req.Context().Done():
+								_ = pw.Close()
+								return
+							case <-ticker.C:
+								if aid%2 == 1 {
+									_, _ = pw.Write([]byte(wrapWebChannelFrame(aid, cidOnly)))
+								} else {
+									_, _ = pw.Write([]byte(wrapWebChannelFrame(aid, ridOnly)))
+								}
+								aid++
+							}
+						}
+					}()
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: pr}, nil
 				default:
 					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
 				}
@@ -1434,7 +1454,7 @@ func TestWebChannelWaitsForConfigAckAndSplitsInitialStallTimeout(t *testing.T) {
 			StealthClient:  sc,
 			ProofClient:    proof.NewClient(proofSrv.URL),
 			CookieHeader:   "SAPISID=test",
-			NoFrameTimeout: 5 * time.Second,
+			NoFrameTimeout: 180 * time.Millisecond,
 			Prompt:         "hi",
 		}, nil)
 		elapsed := time.Since(start)
@@ -1442,8 +1462,23 @@ func TestWebChannelWaitsForConfigAckAndSplitsInitialStallTimeout(t *testing.T) {
 		if !errors.As(err, &ue) || ue.Code != "upstream_stalled" {
 			t.Fatalf("expected upstream_stalled, got %v", err)
 		}
-		if elapsed > 2*time.Second {
-			t.Fatalf("expected initial black-hole stall to trigger near 180ms (not 5s), elapsed=%v", elapsed)
+		if elapsed > 600*time.Millisecond {
+			t.Fatalf("CID/RID echo frames must not reset watchdog, elapsed=%v", elapsed)
+		}
+	})
+
+	t.Run("trace_records_unparsed_proto_tags_without_leaking_payload", func(t *testing.T) {
+		var w proto.Writer
+		w.String(3, "SECRET_USER_TEXT_MUST_NOT_APPEAR")
+		w.Uint(5, 1013)
+		tr := newWCFrameTrace(time.Now())
+		tr.addUnparsed(7, "unparsed", w.Bytes())
+		s := tr.summary()
+		if tr.unparsedCount() != 1 || !strings.Contains(s, "unparsed@7") || !strings.Contains(s, "tags=3:2,5:0") {
+			t.Fatalf("unexpected unparsed trace summary: %q", s)
+		}
+		if strings.Contains(s, "SECRET_USER_TEXT") {
+			t.Fatalf("trace leaked payload text: %q", s)
 		}
 	})
 }

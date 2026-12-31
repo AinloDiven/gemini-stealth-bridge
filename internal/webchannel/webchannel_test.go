@@ -166,6 +166,18 @@ func TestWebChannelClientLifecycleOverStealthClient(t *testing.T) {
 			if got := headerVal("x-same-domain"); got != "" {
 				t.Errorf("x-same-domain should be empty/omitted, got %q", got)
 			}
+			if got := headerVal("x-http-session-id"); got != "" {
+				t.Errorf("x-http-session-id should be omitted on outer headers (matches HAR), got %q", got)
+			}
+			if got := headerVal("x-goog-authuser"); got != "" {
+				t.Errorf("x-goog-authuser should be omitted on outer headers (matches HAR), got %q", got)
+			}
+			if got := headerVal("pragma"); got != "no-cache" {
+				t.Errorf("pragma = %q, want no-cache", got)
+			}
+			if got := headerVal("cache-control"); got != "no-cache" {
+				t.Errorf("cache-control = %q, want no-cache", got)
+			}
 			if got := headerVal("sec-fetch-site"); got != "same-site" {
 				t.Errorf("sec-fetch-site = %q, want same-site", got)
 			}

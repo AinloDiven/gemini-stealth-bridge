@@ -63,6 +63,8 @@ func (c *Client) headers(contentType string, extra map[string]string) map[string
 		"sec-fetch-site": "same-site",
 		"referer":        Origin + "/",
 		"origin":         Origin,
+		"pragma":         "no-cache",
+		"cache-control":  "no-cache",
 	}
 	if c.cookieHeader != "" {
 		h["cookie"] = c.cookieHeader
@@ -217,17 +219,10 @@ func (s *Session) forwardURL(rid int64) string {
 	return s.c.endpoint + "?" + q.Encode()
 }
 
-func (s *Session) sessionExtraHeaders() map[string]string {
-	return map[string]string{
-		"x-http-session-id": s.gsid,
-		"x-goog-authuser":   s.authUser,
-	}
-}
-
 // Send posts one request slot (ofs 0 = config, 1 = prompt, 2 = ack).
 func (s *Session) Send(ctx context.Context, ofs int, data []byte) ([]byte, error) {
 	form := "count=1&ofs=" + strconv.Itoa(ofs) + "&req0___data__=" + url.QueryEscape(base64.StdEncoding.EncodeToString(data))
-	res, err := s.c.do(ctx, http.MethodPost, s.forwardURL(s.c.nextRID()), []byte(form), "application/x-www-form-urlencoded", s.sessionExtraHeaders())
+	res, err := s.c.do(ctx, http.MethodPost, s.forwardURL(s.c.nextRID()), []byte(form), "application/x-www-form-urlencoded", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +233,7 @@ func (s *Session) Send(ctx context.Context, ofs int, data []byte) ([]byte, error
 func (s *Session) SendPair(ctx context.Context, data0, data1 []byte) ([]byte, error) {
 	form := "count=2&ofs=0&req0___data__=" + url.QueryEscape(base64.StdEncoding.EncodeToString(data0)) +
 		"&req1___data__=" + url.QueryEscape(base64.StdEncoding.EncodeToString(data1))
-	res, err := s.c.do(ctx, http.MethodPost, s.forwardURL(s.c.nextRID()), []byte(form), "application/x-www-form-urlencoded", s.sessionExtraHeaders())
+	res, err := s.c.do(ctx, http.MethodPost, s.forwardURL(s.c.nextRID()), []byte(form), "application/x-www-form-urlencoded", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +256,7 @@ func (s *Session) backwardURL() string {
 
 // Poll performs a single backward GET and returns any complete frames it carried.
 func (s *Session) Poll(ctx context.Context) ([]Frame, error) {
-	res, err := s.c.do(ctx, http.MethodGet, s.backwardURL(), nil, "", s.sessionExtraHeaders())
+	res, err := s.c.do(ctx, http.MethodGet, s.backwardURL(), nil, "", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -290,7 +285,7 @@ func (s *Session) StreamWithHeaders(ctx context.Context, onHeaders func(status i
 		Method:    http.MethodGet,
 		URL:       s.backwardURL(),
 		Kind:      transport.ReqKindCORS,
-		Headers:   s.c.headers("", s.sessionExtraHeaders()),
+		Headers:   s.c.headers("", nil),
 		OnHeaders: onHeaders,
 		OnChunk: func(chunk string) error {
 			buf = append(buf, chunk...)

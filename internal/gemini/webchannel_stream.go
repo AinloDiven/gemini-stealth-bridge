@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/proof"
+	"github.com/azrinaldi/gemini-stealth-bridge/internal/proto"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/transport"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/webchannel"
 )
@@ -39,23 +42,99 @@ type WebChannelTurnParams struct {
 }
 
 const (
-	webChannelPostDoneGrace    = 2 * time.Second
-	webChannelPollTimeout      = 3 * time.Second
-	webChannelMaxStreamReopens = 24
-	webChannelMaxEmptyEOFs     = 4
+	webChannelPostDoneGrace      = 2 * time.Second
+	webChannelPollTimeout        = 3 * time.Second
+	webChannelMaxStreamReopens   = 24
+	webChannelMaxEmptyEOFs       = 2
+	webChannelEmptyEOFBackoff    = 50 * time.Millisecond
+	webChannelSlowFirstFrameLog  = 30 * time.Second
+	webChannelMaxTraceEvents     = 48
 )
 
-var (
-	webChannelConfigAckWaitFresh        = 1500 * time.Millisecond
-	webChannelConfigAckWaitContinuation = 2500 * time.Millisecond
-	webChannelInitialFrameTimeout       = 60 * time.Second
-	webChannelEmptyEOFBackoffs          = []time.Duration{
-		150 * time.Millisecond,
-		300 * time.Millisecond,
-		500 * time.Millisecond,
-		750 * time.Millisecond,
+var webChannelConfigAckWait = 2 * time.Second
+
+type wcFrameTrace struct {
+	mu       sync.Mutex
+	start    time.Time
+	events   []string
+	dropped  int
+	unparsed int
+}
+
+func newWCFrameTrace(start time.Time) *wcFrameTrace {
+	return &wcFrameTrace{start: start, events: make([]string, 0, 16)}
+}
+
+func (t *wcFrameTrace) add(tag string) {
+	if t == nil {
+		return
 	}
-)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.events) >= webChannelMaxTraceEvents {
+		t.dropped++
+		return
+	}
+	sec := time.Since(t.start).Seconds()
+	t.events = append(t.events, fmt.Sprintf("%.1fs:%s", sec, tag))
+}
+
+func (t *wcFrameTrace) addUnparsed(aid int64, reason string, raw []byte) {
+	if t == nil {
+		return
+	}
+	tagSummary := ""
+	if len(raw) > 0 {
+		if fields, err := proto.Decode(raw); err == nil && len(fields) > 0 {
+			parts := make([]string, 0, min(len(fields), 6))
+			for i, f := range fields {
+				if i >= 6 {
+					parts = append(parts, "...")
+					break
+				}
+				parts = append(parts, strconv.Itoa(f.Num)+":"+strconv.Itoa(f.Wire))
+			}
+			tagSummary = ",tags=" + strings.Join(parts, ",")
+		}
+	}
+	t.mu.Lock()
+	t.unparsed++
+	if len(t.events) < webChannelMaxTraceEvents {
+		sec := time.Since(t.start).Seconds()
+		t.events = append(t.events, fmt.Sprintf("%.1fs:%s@%d(len=%d%s)", sec, reason, aid, len(raw), tagSummary))
+	} else {
+		t.dropped++
+	}
+	t.mu.Unlock()
+}
+
+func (t *wcFrameTrace) unparsedCount() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.unparsed
+}
+
+func (t *wcFrameTrace) summary() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.dropped > 0 {
+		return strings.Join(t.events, " ") + fmt.Sprintf(" (+%d more)", t.dropped)
+	}
+	return strings.Join(t.events, " ")
+}
+
+func webChannelActionSignature(a *ActionStatus) string {
+	if a == nil {
+		return ""
+	}
+	return a.ToolID + "|" + a.ToolTitle + "|" + a.ThinkingTitle + "|" + a.BranchTitle + "|" + a.StatusTemplate
+}
 
 func runWebChannelTurn(
 	ctx context.Context,
@@ -161,21 +240,19 @@ func runWebChannelTurn(
 	if noFrameTimeout <= 0 {
 		noFrameTimeout = defaultNoFrameTimeout
 	}
-	initialFrameTimeout := noFrameTimeout
-	if webChannelInitialFrameTimeout > 0 && initialFrameTimeout > webChannelInitialFrameTimeout {
-		initialFrameTimeout = webChannelInitialFrameTimeout
-	}
 	noFrameCtx, frameWatch := newPendingFrameWatchdog(ctx)
 	defer frameWatch.Release()
 
 	streamCtx, cancelStream := context.WithCancel(noFrameCtx)
 	defer cancelStream()
 
+	postStartedAt := time.Now()
+	trace := newWCFrameTrace(postStartedAt)
+
 	configAckCh := make(chan struct{})
 	var (
 		configAckOnce sync.Once
 		sawConfigAck  atomic.Bool
-		sawAnyFrame   atomic.Bool
 		reopenCount   atomic.Int32
 		emptyEOFCount atomic.Int32
 	)
@@ -197,6 +274,7 @@ func runWebChannelTurn(
 		lastText           string
 		lastThoughts       string
 		lastActivity       string
+		lastActionSig      string
 		grounding          []GroundingSource
 		failureReply       bool
 		mediaToolActive    bool
@@ -231,9 +309,11 @@ func runWebChannelTurn(
 		for _, f := range frames {
 			for _, b64s := range f.Payload {
 				if b64s == "noop" || b64s == "c" {
+					trace.add(b64s + "@" + strconv.FormatInt(f.AID, 10))
 					continue
 				}
 				if b64s == "stop" {
+					trace.add("stop@" + strconv.FormatInt(f.AID, 10))
 					mu.Lock()
 					sawChannelClosed = true
 					doneNow := sawDone
@@ -245,13 +325,16 @@ func runWebChannelTurn(
 				}
 				raw, derr := decodeBase64Payload(b64s)
 				if derr != nil {
+					trace.addUnparsed(f.AID, "badb64", nil)
 					continue
 				}
 				if isWebChannelConfigAck(raw) {
+					trace.add("ack@" + strconv.FormatInt(f.AID, 10))
 					markConfigAck()
 					continue
 				}
 				if isWebChannelStreamEnd(raw) {
+					trace.add("end@" + strconv.FormatInt(f.AID, 10))
 					mu.Lock()
 					sawChannelClosed = true
 					doneNow := sawDone
@@ -263,10 +346,12 @@ func runWebChannelTurn(
 				}
 				u, ok := ParseWebChannelPayload(raw)
 				if !ok {
+					trace.addUnparsed(f.AID, "unparsed", raw)
 					continue
 				}
 				markConfigAck()
 				if prevRID != "" && u.RID == prevRID {
+					trace.add("prevRID@" + strconv.FormatInt(f.AID, 10))
 					continue
 				}
 
@@ -399,23 +484,45 @@ func runWebChannelTurn(
 					frameCount++
 				}
 
-				if !progress {
-					if u.CID != "" && resCID != "" {
-						progress = true
-					}
-					if u.RID != "" && resRID != "" {
-						progress = true
-					}
-				}
+				// Only real generation activity (text, thoughts, media, activity, or a
+				// new tool/thinking Action card) resets the watchdog and starts the
+				// generation window. Session receipts (CID/RID-only echoes like AID=3/4)
+				// must never reset the watchdog or mask a stalled upstream turn.
 				if act := strings.TrimSpace(u.Activity); act != "" && act != lastActivity {
 					lastActivity = act
 					progress = true
+				}
+				if actSig := webChannelActionSignature(u.Action); actSig != "" && actSig != lastActionSig {
+					lastActionSig = actSig
+					progress = true
+				}
+
+				switch {
+				case u.Done:
+					trace.add("done@" + strconv.FormatInt(f.AID, 10))
+				case len(u.GeneratedImages) > 0 || len(u.GeneratedVideos) > 0:
+					trace.add("media@" + strconv.FormatInt(f.AID, 10))
+				case u.Text != "":
+					trace.add("text@" + strconv.FormatInt(f.AID, 10))
+				case u.Thoughts != "":
+					trace.add("thought@" + strconv.FormatInt(f.AID, 10))
+				case u.Action != nil || strings.TrimSpace(u.Activity) != "":
+					trace.add("act@" + strconv.FormatInt(f.AID, 10))
+				case u.Token != "":
+					trace.add("tok@" + strconv.FormatInt(f.AID, 10))
+				case u.FailureReply:
+					trace.add("fail@" + strconv.FormatInt(f.AID, 10))
+				case u.RID != "":
+					trace.add("rid@" + strconv.FormatInt(f.AID, 10))
+				case u.CID != "":
+					trace.add("cid@" + strconv.FormatInt(f.AID, 10))
+				default:
+					trace.add("meta@" + strconv.FormatInt(f.AID, 10))
 				}
 
 				if sawDone {
 					frameWatch.Disarm()
 				} else if progress {
-					sawAnyFrame.Store(true)
 					frameWatch.Reset(noFrameTimeout)
 				}
 
@@ -479,7 +586,6 @@ func runWebChannelTurn(
 		return false, nil
 	}
 
-	postStartedAt := time.Now()
 	streamDone := make(chan struct{})
 	go func() {
 		defer close(streamDone)
@@ -494,7 +600,7 @@ func runWebChannelTurn(
 			err := sess.StreamWithHeaders(streamCtx, func(status int) {
 				if status == 200 && !armedWatchdog {
 					armedWatchdog = true
-					frameWatch.Arm(initialFrameTimeout)
+					frameWatch.Arm(noFrameTimeout)
 				}
 			}, func(frames []webchannel.Frame) bool {
 				stop, perr := processFrames(frames)
@@ -526,25 +632,19 @@ func runWebChannelTurn(
 			}
 
 			// Google's WebChannel server closes each backward long-poll GET after
-			// ~45-47s with a clean HTTP 200 EOF while a long turn (multi-search,
-			// deep thinking, media generation) is still running. Reopen immediately
-			// with the updated AID unless the channel stopped advancing.
+			// ~45-47s with a clean HTTP 200 EOF while a long turn is still running.
+			// Reopen with the updated AID unless the channel stopped advancing.
 			if sess.LastAID() <= aidBefore {
 				emptyEOFs++
 				emptyEOFCount.Add(1)
+				trace.add(fmt.Sprintf("emptyEOF#%d@%d", emptyEOFs, sess.LastAID()))
 				if emptyEOFs >= webChannelMaxEmptyEOFs {
 					break
-				}
-				backoff := 150 * time.Millisecond
-				if idx := emptyEOFs - 1; idx >= 0 && idx < len(webChannelEmptyEOFBackoffs) {
-					backoff = webChannelEmptyEOFBackoffs[idx]
-				} else if len(webChannelEmptyEOFBackoffs) > 0 {
-					backoff = webChannelEmptyEOFBackoffs[len(webChannelEmptyEOFBackoffs)-1]
 				}
 				select {
 				case <-streamCtx.Done():
 					return
-				case <-time.After(backoff):
+				case <-time.After(webChannelEmptyEOFBackoff):
 				}
 			} else {
 				emptyEOFs = 0
@@ -552,25 +652,21 @@ func runWebChannelTurn(
 
 			reopens++
 			reopenCount.Add(1)
+			trace.add(fmt.Sprintf("reopen#%d@%d", reopens, sess.LastAID()))
 			if reopens > webChannelMaxStreamReopens {
 				break
 			}
 		}
 	}()
 
-	// Match Chrome's WebChannel ordering: open the backward stream right after
-	// ofs=0 and wait for the server's config ACK frame ([[2,["CgA="]]], AID>=2)
-	// before posting ofs=1, with a bounded fallback timeout for mocks or silent
-	// servers. This avoids racing ofs=1 ahead of slow continuation context loads.
-	ackWait := webChannelConfigAckWaitFresh
-	if contCID != "" {
-		ackWait = webChannelConfigAckWaitContinuation
-	}
+	// Match Chrome's WebChannel handshake ordering: open the backward stream right
+	// after ofs=0 and wait for the config ACK frame ([[2,["CgA="]]], AID>=2)
+	// before posting ofs=1, with a bounded fallback timeout for silent/mock servers.
 	select {
 	case <-configAckCh:
 	case <-streamDone:
 	case <-noFrameCtx.Done():
-	case <-time.After(ackWait):
+	case <-time.After(webChannelConfigAckWait):
 	}
 
 	if sendErr := func() error {
@@ -602,14 +698,10 @@ func runWebChannelTurn(
 			mu.Lock()
 			cand := sawCandidate
 			mu.Unlock()
-			effectiveTimeout := initialFrameTimeout
-			if sawAnyFrame.Load() {
-				effectiveTimeout = noFrameTimeout
-			}
-			log.Printf("[webchannel] stream stalled during send (cont=%v ack=%v aid=%d reopens=%d emptyEOFs=%d cand=%v timeout=%v)",
-				contCID != "", sawConfigAck.Load(), sess.LastAID(), reopenCount.Load(), emptyEOFCount.Load(), cand, effectiveTimeout)
+			log.Printf("[webchannel] stream stalled during send (cont=%v ack=%v aid=%d reopens=%d emptyEOFs=%d cand=%v timeout=%v trace=[%s])",
+				contCID != "", sawConfigAck.Load(), sess.LastAID(), reopenCount.Load(), emptyEOFCount.Load(), cand, noFrameTimeout, trace.summary())
 			if !cand {
-				return nil, noFrameStallError(effectiveTimeout, nil)
+				return nil, noFrameStallError(noFrameTimeout, nil)
 			}
 			return nil, transport.NewUpstreamError("upstream stream interrupted after receiving frames", 502, "incomplete_upstream_response", nil, sendErr)
 		}
@@ -638,14 +730,10 @@ func runWebChannelTurn(
 		if graceCancelled.Load() {
 			sErr = nil
 		} else if frameWatch.Expired() && ctx.Err() == nil {
-			effectiveTimeout := initialFrameTimeout
-			if sawAnyFrame.Load() {
-				effectiveTimeout = noFrameTimeout
-			}
-			log.Printf("[webchannel] stream stalled (cont=%v ack=%v aid=%d reopens=%d emptyEOFs=%d cand=%v timeout=%v)",
-				contCID != "", sawConfigAck.Load(), sess.LastAID(), reopenCount.Load(), emptyEOFCount.Load(), cand, effectiveTimeout)
+			log.Printf("[webchannel] stream stalled (cont=%v ack=%v aid=%d reopens=%d emptyEOFs=%d cand=%v timeout=%v trace=[%s])",
+				contCID != "", sawConfigAck.Load(), sess.LastAID(), reopenCount.Load(), emptyEOFCount.Load(), cand, noFrameTimeout, trace.summary())
 			if !cand {
-				return nil, noFrameStallError(effectiveTimeout, nil)
+				return nil, noFrameStallError(noFrameTimeout, nil)
 			}
 			return nil, transport.NewUpstreamError("upstream stream interrupted after receiving frames", 502, "incomplete_upstream_response", nil, sErr)
 		} else {
@@ -653,22 +741,26 @@ func runWebChannelTurn(
 		}
 	}
 	if !cand && frameWatch.Expired() && ctx.Err() == nil {
-		effectiveTimeout := initialFrameTimeout
-		if sawAnyFrame.Load() {
-			effectiveTimeout = noFrameTimeout
-		}
-		log.Printf("[webchannel] stream expired without candidate (cont=%v ack=%v aid=%d reopens=%d emptyEOFs=%d timeout=%v)",
-			contCID != "", sawConfigAck.Load(), sess.LastAID(), reopenCount.Load(), emptyEOFCount.Load(), effectiveTimeout)
-		return nil, noFrameStallError(effectiveTimeout, nil)
+		log.Printf("[webchannel] stream expired without candidate (cont=%v ack=%v aid=%d reopens=%d emptyEOFs=%d timeout=%v trace=[%s])",
+			contCID != "", sawConfigAck.Load(), sess.LastAID(), reopenCount.Load(), emptyEOFCount.Load(), noFrameTimeout, trace.summary())
+		return nil, noFrameStallError(noFrameTimeout, nil)
 	}
 	frameWatch.Disarm()
 	mu.Lock()
 	incompleteEnded := !sawDone && (reopenCount.Load() > 0 || emptyEOFCount.Load() > 0)
 	closedSnap := sawChannelClosed
+	firstFrameSnap := firstFrameAt
 	mu.Unlock()
 	if incompleteEnded {
-		log.Printf("[webchannel] stream ended without done (cont=%v ack=%v aid=%d reopens=%d emptyEOFs=%d cand=%v closed=%v elapsed=%v)",
-			contCID != "", sawConfigAck.Load(), sess.LastAID(), reopenCount.Load(), emptyEOFCount.Load(), cand, closedSnap, time.Since(postStartedAt).Round(time.Millisecond))
+		log.Printf("[webchannel] stream ended without done (cont=%v ack=%v aid=%d reopens=%d emptyEOFs=%d cand=%v closed=%v elapsed=%v trace=[%s])",
+			contCID != "", sawConfigAck.Load(), sess.LastAID(), reopenCount.Load(), emptyEOFCount.Load(), cand, closedSnap, time.Since(postStartedAt).Round(time.Millisecond), trace.summary())
+	} else if trace.unparsedCount() > 0 || (!firstFrameSnap.IsZero() && firstFrameSnap.Sub(postStartedAt) >= webChannelSlowFirstFrameLog) {
+		firstWait := time.Duration(0)
+		if !firstFrameSnap.IsZero() {
+			firstWait = firstFrameSnap.Sub(postStartedAt).Round(time.Millisecond)
+		}
+		log.Printf("[webchannel] diagnostic trace (cont=%v ack=%v aid=%d reopens=%d unparsed=%d firstFrame=%v elapsed=%v trace=[%s])",
+			contCID != "", sawConfigAck.Load(), sess.LastAID(), reopenCount.Load(), trace.unparsedCount(), firstWait, time.Since(postStartedAt).Round(time.Millisecond), trace.summary())
 	}
 
 	// Continuation turns may finish the replayed stream before the new turn's
