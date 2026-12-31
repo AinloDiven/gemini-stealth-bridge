@@ -1325,3 +1325,125 @@ func TestRunWebChannelTurnStopsReopenOnChannelCloseOrEmptyEOF(t *testing.T) {
 		}
 	})
 }
+
+func TestWebChannelWaitsForConfigAckAndSplitsInitialStallTimeout(t *testing.T) {
+	proofSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/proof" {
+			_ = json.NewEncoder(w).Encode(proof.Proof{Proof: "!p_ack", Salt: "0123456789abcdef0123456789abcdef", Text: "hi"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer proofSrv.Close()
+
+	t.Run("ofs1_waits_for_CgA_and_sends_AID2", func(t *testing.T) {
+		finalDone := base64.StdEncoding.EncodeToString(encodeTestWebChannelPayload("c_ack", "r_ack", "rc_ack", "ack worked", "", "Aw_ACK_TOK", "56fdd199312815e2", "Helium", "", 2, true, nil))
+		var (
+			mu          sync.Mutex
+			ofs1AID     string
+			ofs1At      time.Time
+			cgAckSentAt time.Time
+		)
+		pr, pw := io.Pipe()
+		sc, _ := transport.NewStealthClient(transport.ClientConfig{
+			CustomDoer: &wcStubDoer{fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+				q := req.URL.Query()
+				var rawBody []byte
+				if req.Body != nil {
+					rawBody, _ = io.ReadAll(req.Body)
+				}
+				switch {
+				case q.Get("CVER") == "22":
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{"X-Http-Session-Id": []string{"GACK"}}, Body: io.NopCloser(strings.NewReader(wrapWebChannelFrame(0, "c", "SACK")))}, nil
+				case q.Get("TYPE") == "xmlhttp":
+					go func() {
+						time.Sleep(120 * time.Millisecond)
+						mu.Lock()
+						cgAckSentAt = time.Now()
+						mu.Unlock()
+						_, _ = pw.Write([]byte(wrapWebChannelFrame(1, "noop") + wrapWebChannelFrame(2, "CgA=")))
+					}()
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: pr}, nil
+				case strings.Contains(string(rawBody), "ofs=1"):
+					mu.Lock()
+					ofs1AID = q.Get("AID")
+					ofs1At = time.Now()
+					mu.Unlock()
+					go func() {
+						_, _ = pw.Write([]byte(wrapWebChannelFrame(3, finalDone) + wrapWebChannelFrame(4, "IgA=")))
+						_ = pw.Close()
+					}()
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+				default:
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+				}
+			}},
+		})
+
+		resp, err := runWebChannelTurn(context.Background(), WebChannelTurnParams{
+			StealthClient: sc,
+			ProofClient:   proof.NewClient(proofSrv.URL),
+			CookieHeader:  "SAPISID=test",
+			Metadata:      []any{"c_prev", "r_prev", "", nil, nil, nil, nil, nil, nil, "Aw_PREV_TOK"},
+			Turn:          36,
+			Prompt:        "hi",
+		}, nil)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if resp.Body != "ack worked" {
+			t.Fatalf("unexpected body: %q", resp.Body)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if ofs1AID != "2" {
+			t.Fatalf("expected ofs=1 to send AID=2 after CgA= ACK, got AID=%q", ofs1AID)
+		}
+		if ofs1At.Before(cgAckSentAt) {
+			t.Fatalf("ofs=1 sent before CgA= ACK arrived (ofs1=%v ack=%v)", ofs1At, cgAckSentAt)
+		}
+	})
+
+	t.Run("initial_blackhole_expires_at_initial_timeout_not_full_noFrameTimeout", func(t *testing.T) {
+		origInit := webChannelInitialFrameTimeout
+		origAck := webChannelConfigAckWaitFresh
+		webChannelInitialFrameTimeout = 180 * time.Millisecond
+		webChannelConfigAckWaitFresh = 40 * time.Millisecond
+		t.Cleanup(func() {
+			webChannelInitialFrameTimeout = origInit
+			webChannelConfigAckWaitFresh = origAck
+		})
+
+		sc, _ := transport.NewStealthClient(transport.ClientConfig{
+			CustomDoer: &wcStubDoer{fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+				q := req.URL.Query()
+				switch {
+				case q.Get("CVER") == "22":
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{"X-Http-Session-Id": []string{"GBH"}}, Body: io.NopCloser(strings.NewReader(wrapWebChannelFrame(0, "c", "SBH")))}, nil
+				case q.Get("TYPE") == "xmlhttp":
+					// Headers 200 OK arrive immediately, then silence forever (0 candidate/activity frames).
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(&blockingBodyReader{ctx: req.Context()})}, nil
+				default:
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+				}
+			}},
+		})
+
+		start := time.Now()
+		_, err := runWebChannelTurn(context.Background(), WebChannelTurnParams{
+			StealthClient:  sc,
+			ProofClient:    proof.NewClient(proofSrv.URL),
+			CookieHeader:   "SAPISID=test",
+			NoFrameTimeout: 5 * time.Second,
+			Prompt:         "hi",
+		}, nil)
+		elapsed := time.Since(start)
+		var ue *transport.UpstreamError
+		if !errors.As(err, &ue) || ue.Code != "upstream_stalled" {
+			t.Fatalf("expected upstream_stalled, got %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("expected initial black-hole stall to trigger near 180ms (not 5s), elapsed=%v", elapsed)
+		}
+	})
+}
