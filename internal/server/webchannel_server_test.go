@@ -1337,3 +1337,85 @@ func TestWebChannelRealAccountClientE2EAndStreamGenerateFallback(t *testing.T) {
 			recSG.Code, sawStreamGenerate, recSG.Body.String())
 	}
 }
+
+type wakeTrackingClient struct {
+	*transportMockUpstream
+	wakeCalls atomic.Int32
+}
+
+func (w *wakeTrackingClient) WakeExternalBridge(ctx context.Context) (bool, error) {
+	w.wakeCalls.Add(1)
+	return true, nil
+}
+
+func TestIdleSleepPausesBackgroundAndWakesExternalBridgeOnChat(t *testing.T) {
+	srv, acct, baseMock := newWebChannelTestHarness(t, "webchannel", "http://127.0.0.1:20136", "external")
+	var availCalls atomic.Int32
+	baseMock.modelsFn = func(ctx context.Context, force bool) (*gemini.AvailableModelsResult, error) {
+		availCalls.Add(1)
+		return &gemini.AvailableModelsResult{Status: 200, Models: acct.Models, Capacity: 2}, nil
+	}
+	baseMock.streamFn = func(ctx context.Context, p string, opts gemini.StreamOptions, onFrame func(*gemini.LineParseResult) error) (*gemini.StreamResponse, error) {
+		_ = onFrame(&gemini.LineParseResult{
+			CID:             "c_wake",
+			RID:             "r_wake",
+			AnsweredModelID: "56fdd199312815e2",
+			Frames:          []gemini.Frame{{RCID: "rc_wake", Text: "awake!", Done: true, AnsweredModelID: "56fdd199312815e2"}},
+		})
+		return &gemini.StreamResponse{Status: 200, CID: "c_wake", RID: "r_wake"}, nil
+	}
+	waker := &wakeTrackingClient{transportMockUpstream: baseMock}
+	acct.Client = waker
+
+	curTime := time.Date(2026, 12, 31, 14, 0, 0, 0, time.UTC)
+	srv.clock = func() time.Time { return curTime }
+	srv.UpdateCfg(func(c *config.Config) {
+		c.IdleSleepMin = 29 * time.Minute
+		c.IdleSleepMax = 35 * time.Minute
+		c.ModelRefreshEvery = 30 * time.Minute
+	})
+
+	// Initial scheduler step arms idle deadline (still active).
+	acct.NextModelRefAt = curTime.Add(-1 * time.Minute)
+	srv.RunSchedulerStep(context.Background(), curTime)
+	if got := availCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 active model refresh before sleep, got %d", got)
+	}
+
+	// Advance 36 minutes (past 35m max) -> enters SLEEPING, pauses background refreshes!
+	curTime = curTime.Add(36 * time.Minute)
+	acct.NextModelRefAt = curTime.Add(-1 * time.Minute)
+	srv.RunSchedulerStep(context.Background(), curTime)
+	if got := availCalls.Load(); got != 1 {
+		t.Fatalf("expected 0 model refreshes while sleeping, got %d", got)
+	}
+
+	// Passive GET /health and GET /v1/models must report sleeping and must NOT wake!
+	recH := doJSONRequest(t, srv, http.MethodGet, "/health", nil, nil)
+	if recH.Code != 200 || !strings.Contains(recH.Body.String(), `"sleepState":"sleeping"`) {
+		t.Fatalf("expected /health sleepState=sleeping, got %d %s", recH.Code, recH.Body.String())
+	}
+	recM := doJSONRequest(t, srv, http.MethodGet, "/v1/models", nil, nil)
+	if recM.Code != 200 {
+		t.Fatalf("expected cached /v1/models 200 while sleeping, got %d", recM.Code)
+	}
+	if waker.wakeCalls.Load() != 0 {
+		t.Fatalf("passive /health and /v1/models must not wake bridge, wakeCalls=%d", waker.wakeCalls.Load())
+	}
+
+	// Real user chat wakes gsb and triggers WakeExternalBridge!
+	recChat := doJSONRequest(t, srv, http.MethodPost, "/v1/chat/completions", nil, map[string]any{
+		"model":    "gemini-4-hydrogen",
+		"messages": []any{map[string]any{"role": "user", "content": "wake up"}},
+	})
+	if recChat.Code != 200 {
+		t.Fatalf("expected chat after sleep to succeed, got %d %s", recChat.Code, recChat.Body.String())
+	}
+	if waker.wakeCalls.Load() != 1 {
+		t.Fatalf("expected 1 WakeExternalBridge call on wake, got %d", waker.wakeCalls.Load())
+	}
+	recH2 := doJSONRequest(t, srv, http.MethodGet, "/health", nil, nil)
+	if !strings.Contains(recH2.Body.String(), `"sleepState":"active"`) {
+		t.Fatalf("expected /health sleepState=active after chat, got %s", recH2.Body.String())
+	}
+}

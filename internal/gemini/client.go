@@ -1000,6 +1000,32 @@ func (ac *AccountClient) syncCookiesFromBridge(ctx context.Context) (bool, error
 	return true, nil
 }
 
+// WakeExternalBridge notifies an external WAA proof bridge (POST /wake) when
+// resuming from idle sleep so it can refresh stale rotating cookies before gsb
+// opens a fresh gemini.google.com/app session.
+func (ac *AccountClient) WakeExternalBridge(ctx context.Context) (bool, error) {
+	if !ac.ExternalCookieOwner() {
+		return false, nil
+	}
+	ac.mu.RLock()
+	pc := ac.proofClient
+	ac.mu.RUnlock()
+	if pc == nil {
+		return false, nil
+	}
+	woke, err := pc.Wake(ctx)
+	if err != nil {
+		return false, err
+	}
+	if woke {
+		ac.mu.Lock()
+		ac.bootstrappedAt = time.Time{}
+		ac.mu.Unlock()
+		_, _ = ac.syncCookiesFromBridge(ctx)
+	}
+	return woke, nil
+}
+
 // Bootstrap loads https://gemini.google.com/app over the account's stealth session
 // and extracts SNlM0e (at), cfb2h (bl), FdrFJe (f.sid), QrtxK, d2zJAe, PI9WOb,
 // pushId, pctx, and email.

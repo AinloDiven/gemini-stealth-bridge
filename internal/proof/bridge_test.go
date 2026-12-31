@@ -286,3 +286,33 @@ func TestClientBearerTokenAuthAndRedaction(t *testing.T) {
 		t.Fatalf("authenticated Rotate failed: %v", err)
 	}
 }
+
+func TestClientWakeAnd404Fallback(t *testing.T) {
+	const tok = "wake_tok_123"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/wake" && r.Method == http.MethodPost {
+			if r.Header.Get("Authorization") != "Bearer "+tok {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(WakeResult{Woke: true, State: "active", Rotated: true})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	c := NewClientWithToken(srv.URL, tok)
+	woke, err := c.Wake(context.Background())
+	if err != nil || !woke {
+		t.Fatalf("Wake = (%v, %v), want (true, nil)", woke, err)
+	}
+
+	// Older bridge without /wake returns 404 -> treated as (false, nil).
+	srv404 := httptest.NewServer(http.NotFoundHandler())
+	defer srv404.Close()
+	woke404, err404 := NewClient(srv404.URL).Wake(context.Background())
+	if err404 != nil || woke404 {
+		t.Fatalf("Wake 404 fallback = (%v, %v), want (false, nil)", woke404, err404)
+	}
+}

@@ -60,6 +60,16 @@ type cookieResponse struct {
 	Cookies []Cookie `json:"cookies"`
 }
 
+// WakeResult describes the response returned by POST /wake on bridges that
+// support idle sleep.
+type WakeResult struct {
+	Woke             bool   `json:"woke"`
+	State            string `json:"state,omitempty"`
+	Rotated          bool   `json:"rotated,omitempty"`
+	RotateStatus     *int   `json:"rotateStatus,omitempty"`
+	CookieGeneration int    `json:"cookieGeneration,omitempty"`
+}
+
 // Client is an HTTP client for a local WAA proof bridge.
 type Client struct {
 	BaseURL string
@@ -89,21 +99,21 @@ func (c *Client) httpClient() *http.Client {
 	return &http.Client{Timeout: 120 * time.Second}
 }
 
-func (c *Client) do(ctx context.Context, method, path string, body any) ([]byte, error) {
+func (c *Client) doStatus(ctx context.Context, method, path string, body any) (int, []byte, error) {
 	if c == nil || strings.TrimSpace(c.BaseURL) == "" {
-		return nil, fmt.Errorf("proof bridge %s: empty base URL", path)
+		return 0, nil, fmt.Errorf("proof bridge %s: empty base URL", path)
 	}
 	var reqBody io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return nil, fmt.Errorf("proof bridge %s: encode request: %w", path, err)
+			return 0, nil, fmt.Errorf("proof bridge %s: encode request: %w", path, err)
 		}
 		reqBody = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, reqBody)
 	if err != nil {
-		return nil, fmt.Errorf("proof bridge %s: build request: %w", path, err)
+		return 0, nil, fmt.Errorf("proof bridge %s: build request: %w", path, err)
 	}
 	req.Header.Set("Accept", "application/json")
 	if tok := strings.TrimSpace(c.Token); tok != "" {
@@ -115,22 +125,27 @@ func (c *Client) do(ctx context.Context, method, path string, body any) ([]byte,
 
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("proof bridge %s: %w", path, err)
+		return 0, nil, fmt.Errorf("proof bridge %s: %w", path, err)
 	}
 	defer resp.Body.Close()
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return nil, fmt.Errorf("proof bridge %s: read response: %w", path, err)
+		return resp.StatusCode, nil, fmt.Errorf("proof bridge %s: read response: %w", path, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet := sanitizeErrorSnippet(string(data), 300)
 		if snippet == "" {
-			return nil, fmt.Errorf("proof bridge %s: http %d", path, resp.StatusCode)
+			return resp.StatusCode, data, fmt.Errorf("proof bridge %s: http %d", path, resp.StatusCode)
 		}
-		return nil, fmt.Errorf("proof bridge %s: http %d: %s", path, resp.StatusCode, snippet)
+		return resp.StatusCode, data, fmt.Errorf("proof bridge %s: http %d: %s", path, resp.StatusCode, snippet)
 	}
-	return data, nil
+	return resp.StatusCode, data, nil
+}
+
+func (c *Client) do(ctx context.Context, method, path string, body any) ([]byte, error) {
+	_, data, err := c.doStatus(ctx, method, path, body)
+	return data, err
 }
 
 // Proof generates a WAA proof binding prompt and salt. When refresh is true,
@@ -179,6 +194,26 @@ func (c *Client) Cookies(ctx context.Context) ([]Cookie, string, error) {
 func (c *Client) Rotate(ctx context.Context) error {
 	_, err := c.do(ctx, http.MethodPost, "/rotate", struct{}{})
 	return err
+}
+
+// Wake notifies a sleep-capable proof bridge (POST /wake) to leave idle sleep
+// and refresh stale cookies before upstream calls. Bridges that do not
+// implement /wake (HTTP 404) are treated as already awake.
+func (c *Client) Wake(ctx context.Context) (bool, error) {
+	status, data, err := c.doStatus(ctx, http.MethodPost, "/wake", struct{}{})
+	if err != nil {
+		if status == http.StatusNotFound {
+			return false, nil
+		}
+		return false, err
+	}
+	var out WakeResult
+	if len(data) > 0 {
+		if uErr := json.Unmarshal(data, &out); uErr != nil {
+			return false, fmt.Errorf("proof bridge /wake: decode response: %w", uErr)
+		}
+	}
+	return out.Woke || out.Rotated, nil
 }
 
 // Health checks whether the proof bridge is reachable and healthy (GET /health).

@@ -68,6 +68,12 @@ type WaaProofTokenConfigurable interface {
 	SetWaaProofToken(token string)
 }
 
+// ExternalBridgeWaker is an optional interface implemented by *gemini.AccountClient
+// to wake a sleeping external WAA proof sidecar when user traffic resumes.
+type ExternalBridgeWaker interface {
+	WakeExternalBridge(ctx context.Context) (bool, error)
+}
+
 // AccountState holds the server-side state and cached metadata for one Google account.
 type AccountState struct {
 	mu               sync.RWMutex
@@ -208,6 +214,16 @@ type Server struct {
 	mediaItems map[string]*mediaEntry
 	mediaOrder []string
 	mediaBytes int
+
+	// Human-like idle sleep state (Scheme A): when BRIDGE_IDLE_SLEEP_MIN_MS > 0,
+	// background polling pauses after a randomized idle window until real user
+	// traffic arrives.
+	sleepMu          sync.Mutex
+	lastUserActivity time.Time
+	idleSleepAt      time.Time
+	idleSleeping     bool
+	sleepSince       time.Time
+	wakeCount        atomic.Int64
 }
 
 // New constructs a new Server from cfg.
@@ -303,6 +319,139 @@ func (s *Server) now() time.Time {
 		return s.clock()
 	}
 	return time.Now()
+}
+
+func (s *Server) idleSleepRange(cfg config.Config) (time.Duration, time.Duration) {
+	minD, maxD := cfg.IdleSleepMin, cfg.IdleSleepMax
+	if minD <= 0 && maxD <= 0 {
+		return 0, 0
+	}
+	if minD <= 0 {
+		minD = maxD
+	}
+	if maxD < minD {
+		maxD = minD
+	}
+	return minD, maxD
+}
+
+func (s *Server) isIdleSleeping(now time.Time) bool {
+	cfg := s.cfgSnapshot()
+	minD, maxD := s.idleSleepRange(cfg)
+	if minD <= 0 {
+		return false
+	}
+	s.sleepMu.Lock()
+	defer s.sleepMu.Unlock()
+	if s.idleSleeping {
+		return true
+	}
+	if s.idleSleepAt.IsZero() {
+		if s.lastUserActivity.IsZero() {
+			s.lastUserActivity = now
+		}
+		s.idleSleepAt = s.lastUserActivity.Add(jitterDuration(minD, maxD))
+	}
+	if !now.Before(s.idleSleepAt) {
+		s.idleSleeping = true
+		s.sleepSince = now
+		idleMin := now.Sub(s.lastUserActivity).Round(time.Second)
+		log.Printf("[sleep] entering idle sleep after %v without user traffic (background Google polling paused)", idleMin)
+		return true
+	}
+	return false
+}
+
+func (s *Server) sleepSnapshot(now time.Time) map[string]any {
+	cfg := s.cfgSnapshot()
+	minD, _ := s.idleSleepRange(cfg)
+	if minD <= 0 {
+		return map[string]any{
+			"enabled": false,
+			"state":   "active",
+		}
+	}
+	sleeping := s.isIdleSleeping(now)
+	s.sleepMu.Lock()
+	lastAct := s.lastUserActivity
+	sleepAt := s.idleSleepAt
+	sleepSince := s.sleepSince
+	s.sleepMu.Unlock()
+	state := "active"
+	if sleeping {
+		state = "sleeping"
+	}
+	out := map[string]any{
+		"enabled":   true,
+		"state":     state,
+		"wakeCount": s.wakeCount.Load(),
+	}
+	if !lastAct.IsZero() {
+		out["idleForSec"] = int64(max(0, now.Sub(lastAct)/time.Second))
+	}
+	if !sleeping && !sleepAt.IsZero() {
+		out["sleepAt"] = sleepAt.UTC().Format(time.RFC3339)
+	}
+	if sleeping && !sleepSince.IsZero() {
+		out["sleepSince"] = sleepSince.UTC().Format(time.RFC3339)
+	}
+	return out
+}
+
+func (s *Server) markUserActivity(ctx context.Context) {
+	cfg := s.cfgSnapshot()
+	minD, maxD := s.idleSleepRange(cfg)
+	now := s.now()
+
+	s.sleepMu.Lock()
+	prevAct := s.lastUserActivity
+	wasSleeping := s.idleSleeping
+	sleptFor := time.Duration(0)
+	if wasSleeping && !s.sleepSince.IsZero() {
+		sleptFor = now.Sub(s.sleepSince).Round(time.Second)
+	}
+	s.lastUserActivity = now
+	s.idleSleeping = false
+	s.sleepSince = time.Time{}
+	if minD > 0 {
+		s.idleSleepAt = now.Add(jitterDuration(minD, maxD))
+	} else {
+		s.idleSleepAt = time.Time{}
+	}
+	nextDeadline := s.idleSleepAt
+	s.sleepMu.Unlock()
+
+	needsBridgeWake := wasSleeping || (minD > 0 && !prevAct.IsZero() && now.Sub(prevAct) >= minD)
+	if !needsBridgeWake {
+		return
+	}
+	if wasSleeping {
+		s.wakeCount.Add(1)
+		log.Printf("[sleep] waking up on user request (slept=%v, nextSleepIn=%v)", sleptFor, nextDeadline.Sub(now).Round(time.Second))
+	}
+
+	// Push background refresh/prewarm deadlines out with randomized jitter so
+	// they do not collide with the wake-up user request.
+	for _, a := range s.Accounts() {
+		if a == nil {
+			continue
+		}
+		if wasSleeping {
+			_, nextRef := s.nextRefreshAt(now, a)
+			a.mu.Lock()
+			a.NextModelRefAt = nextRef
+			a.NextPrewarmAt = now.Add(12*time.Minute + jitterDuration(0, 7*time.Minute))
+			a.mu.Unlock()
+		}
+
+		if waker, ok := s.clientFor(a).(ExternalBridgeWaker); ok && waker != nil {
+			wCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			if _, wErr := waker.WakeExternalBridge(wCtx); wErr != nil {
+				log.Printf("[sleep] external bridge wake for %s failed: %v", a.ID, wErr)
+			}
+			cancel()
+		}
+	}
 }
 
 // extractRequestToken extracts the caller's API key from Authorization Bearer,
@@ -574,6 +723,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		accts := s.Accounts()
 		models := len(s.allModels())
 		effProofURL := strings.TrimRight(strings.TrimSpace(cfg.WaaProofURL), "/")
+		sleepInfo := s.sleepSnapshot(s.now())
 		sendJSON(w, 200, map[string]any{
 			"status":      "ok",
 			"service":     "gemini-stealth-bridge",
@@ -584,6 +734,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"profile":     cfg.ImpersonateProfile,
 			"accounts":    len(accts),
 			"models":      models,
+			"sleepState":  sleepInfo["state"],
+			"sleep":       sleepInfo,
 			"upstream":    "gemini.google.com",
 		}, nil)
 		return
@@ -764,7 +916,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.EnsureModels(ctx, true)
 		} else if !hasWarmModels {
 			s.EnsureModels(ctx, false)
-		} else if needsBgRefresh && s.modelsRefreshing.CompareAndSwap(false, true) {
+		} else if needsBgRefresh && !s.isIdleSleeping(s.now()) && s.modelsRefreshing.CompareAndSwap(false, true) {
 			go func() {
 				defer s.modelsRefreshing.Store(false)
 				bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -1278,7 +1430,8 @@ func (s *Server) nextRefreshAt(now time.Time, a *AccountState) (time.Time, time.
 	if refEvery <= 0 {
 		refEvery = 30 * time.Minute
 	}
-	interval := refEvery + randDuration(refEvery/5)
+	// Randomize ±20% around refEvery to avoid robotic fixed-interval polling.
+	interval := (refEvery*4)/5 + randDuration((refEvery*2)/5)
 	if a != nil {
 		a.mu.RLock()
 		failing := a.Fails > 0 || !a.LastFail.IsZero()
@@ -1299,7 +1452,7 @@ const failureRecheckInterval = 2 * time.Minute
 // RunSchedulerStep evaluates one tick of the per-account background scheduler at now.
 func (s *Server) RunSchedulerStep(ctx context.Context, now time.Time) {
 	cfg := s.cfgSnapshot()
-	if inQuietHours(now, cfg.QuietHours) {
+	if inQuietHours(now, cfg.QuietHours) || s.isIdleSleeping(now) {
 		return
 	}
 	accts := s.Accounts()
@@ -1440,9 +1593,9 @@ func (s *Server) RunSchedulerStep(ctx context.Context, now time.Time) {
 					pCancel()
 					a.mu.Lock()
 					if pErr == nil {
-						a.NextPrewarmAt = now.Add(14*time.Minute + jitterDuration(15*time.Second, 90*time.Second))
+						a.NextPrewarmAt = now.Add(12*time.Minute + jitterDuration(0, 7*time.Minute))
 					} else {
-						a.NextPrewarmAt = now.Add(2 * time.Minute)
+						a.NextPrewarmAt = now.Add(2*time.Minute + jitterDuration(0, 2*time.Minute))
 					}
 					a.mu.Unlock()
 				}

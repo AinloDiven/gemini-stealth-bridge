@@ -1953,6 +1953,7 @@ func (s *Server) prepareGenerationWithTransportFilter(
 	toolChoiceRaw any,
 	transportFilter string,
 ) (*preparedGeneration, error) {
+	s.markUserActivity(ctx)
 	rawModel, _ := body["model"].(string)
 	requested, inlineThink := gemini.ParseModelRequest(rawModel)
 

@@ -52,6 +52,8 @@ type Config struct {
 	NoFrameTimeout          time.Duration
 	NoFrameTimeoutExplicit  bool
 	IdleSessionTimeout      time.Duration
+	IdleSleepMin            time.Duration
+	IdleSleepMax            time.Duration
 	MaxSessions             int
 	MaxQueueDepth           int
 	SessionWaitTimeout      time.Duration
@@ -330,6 +332,15 @@ func FromEnv() *Config {
 	if quietHours != "" && !isValidQuietHours(quietHours) {
 		warnings = append(warnings, fmt.Sprintf("invalid BRIDGE_QUIET_HOURS=%q; expected HH:MM-HH:MM", quietHours))
 	}
+	idleSleepMinMs := lookupNonNegInt("BRIDGE_IDLE_SLEEP_MIN_MS", 0)
+	idleSleepMaxMs := lookupNonNegInt("BRIDGE_IDLE_SLEEP_MAX_MS", 0)
+	if idleSleepMinMs > 0 && idleSleepMaxMs == 0 {
+		idleSleepMaxMs = idleSleepMinMs
+	} else if idleSleepMaxMs > 0 && idleSleepMinMs == 0 {
+		idleSleepMinMs = idleSleepMaxMs
+	} else if idleSleepMaxMs > 0 && idleSleepMaxMs < idleSleepMinMs {
+		idleSleepMinMs, idleSleepMaxMs = idleSleepMaxMs, idleSleepMinMs
+	}
 
 	hostVal := lookup("BRIDGE_HOST")
 	if hostVal == "" {
@@ -371,6 +382,8 @@ func FromEnv() *Config {
 		NoFrameTimeout:          time.Duration(lookupPositiveInt("BRIDGE_NO_FRAME_TIMEOUT_MS", 180000, 1000)) * time.Millisecond,
 		NoFrameTimeoutExplicit:  lookup("BRIDGE_NO_FRAME_TIMEOUT_MS") != "",
 		IdleSessionTimeout:      time.Duration(lookupPositiveInt("BRIDGE_IDLE_SESSION_MS", 180000, 1000)) * time.Millisecond,
+		IdleSleepMin:            time.Duration(idleSleepMinMs) * time.Millisecond,
+		IdleSleepMax:            time.Duration(idleSleepMaxMs) * time.Millisecond,
 		MaxSessions:             lookupPositiveInt("BRIDGE_MAX_SESSIONS", 16, 1),
 		MaxQueueDepth:           lookupPositiveInt("BRIDGE_MAX_QUEUE", 4, 1),
 		SessionWaitTimeout:      time.Duration(lookupPositiveInt("BRIDGE_SESSION_WAIT_MS", 10000, 100)) * time.Millisecond,
