@@ -373,3 +373,101 @@ func TestBuildActionStatusPayloadToolTemplateAndAudioMIME(t *testing.T) {
 		t.Fatalf("expected text/html downgraded to application/octet-stream, got %q", got)
 	}
 }
+
+func TestEntityCardsExtensionAndMarkdownFallback(t *testing.T) {
+	shopURL := "https://google.com/search?q=Serving+spoon&ibp=oshop"
+	card := gemini.EntityCard{
+		EntityID:   "11021097002740021797",
+		EntityType: "product",
+		Title:      "Prada Serving Spoon - Gold/silver",
+		URL:        shopURL,
+		Price:      "$170.00",
+		Brand:      "Prada",
+	}
+
+	makeSrv := func() *Server {
+		srv, acct := newTestHarness(false, true)
+		acct.Client = &mockUpstream{
+			streamFn: func(ctx context.Context, p string, opts gemini.StreamOptions, onFrame func(*gemini.LineParseResult) error) (*gemini.StreamResponse, error) {
+				_ = onFrame(&gemini.LineParseResult{
+					CID:             "c_ec",
+					RID:             "r_ec",
+					AnsweredModelID: testModel.ModelID,
+					EntityCards:     []gemini.EntityCard{card},
+					Frames: []gemini.Frame{
+						{
+							RCID:            "rc_ec",
+							Text:            "这就是那把 Prada Serving Spoon。",
+							Done:            true,
+							AnsweredModelID: testModel.ModelID,
+							EntityCards:     []gemini.EntityCard{card},
+						},
+					},
+				})
+				return &gemini.StreamResponse{Status: 200, CID: "c_ec", RID: "r_ec", EntityCards: []gemini.EntityCard{card}}, nil
+			},
+		}
+		return srv
+	}
+
+	t.Run("structured_mode_emits_x_gemini_entity_cards_without_markdown_footer", func(t *testing.T) {
+		srv := makeSrv()
+		raw, _ := json.Marshal(map[string]any{
+			"model":    testModel.ModelName,
+			"stream":   true,
+			"messages": []any{map[string]any{"role": "user", "content": "prada spoon"}},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer audit")
+		req.Header.Set("X-GSB-Media-Mode", "structured")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != 200 {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		body := w.Body.String()
+		for _, want := range []string{`"x_gemini_entity_cards"`, `"11021097002740021797"`, `"$170.00"`, `"Prada Serving Spoon - Gold/silver"`} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("missing %s in SSE:\n%s", want, body)
+			}
+		}
+		if strings.Contains(body, "[Prada Serving Spoon - Gold/silver](") {
+			t.Fatalf("structured mode must not append markdown link footer, got:\n%s", body)
+		}
+	})
+
+	t.Run("markdown_mode_appends_clickable_link_and_nonstream_includes_extension", func(t *testing.T) {
+		srv := makeSrv()
+		raw, _ := json.Marshal(map[string]any{
+			"model":    testModel.ModelName,
+			"stream":   false,
+			"messages": []any{map[string]any{"role": "user", "content": "prada spoon"}},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer audit")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != 200 {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		var parsed struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+			EntityCards []map[string]any `json:"x_gemini_entity_cards"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &parsed); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if len(parsed.Choices) == 0 || !strings.Contains(parsed.Choices[0].Message.Content, "[Prada Serving Spoon - Gold/silver]("+shopURL+") ($170.00)") {
+			t.Fatalf("expected markdown fallback link in default mode, got: %q", w.Body.String())
+		}
+		if len(parsed.EntityCards) != 1 || parsed.EntityCards[0]["entity_id"] != "11021097002740021797" {
+			t.Fatalf("expected x_gemini_entity_cards in non-stream payload, got: %+v", parsed.EntityCards)
+		}
+	})
+}

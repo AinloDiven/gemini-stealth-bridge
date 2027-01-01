@@ -219,6 +219,81 @@ func buildMediaExtensionItems(images []gemini.GeneratedImage, videos []gemini.Ge
 	return items
 }
 
+func buildEntityCardExtensionItems(cards []gemini.EntityCard) []map[string]any {
+	if len(cards) == 0 {
+		return nil
+	}
+	var items []map[string]any
+	for _, c := range cards {
+		if c.URL == "" && c.EntityID == "" && c.Title == "" {
+			continue
+		}
+		item := map[string]any{}
+		if c.EntityID != "" {
+			item["entity_id"] = c.EntityID
+		}
+		if c.EntityType != "" {
+			item["entity_type"] = c.EntityType
+		}
+		if c.Title != "" {
+			item["title"] = c.Title
+		}
+		if c.URL != "" {
+			item["url"] = c.URL
+		}
+		if c.Price != "" {
+			item["price"] = c.Price
+		}
+		if c.Brand != "" {
+			item["brand"] = c.Brand
+		}
+		if c.Merchant != "" {
+			item["merchant"] = c.Merchant
+		}
+		if c.ThumbnailURL != "" {
+			item["thumbnail_url"] = c.ThumbnailURL
+		}
+		items = append(items, item)
+	}
+	return items
+}
+
+func appendEntityCardMarkdown(text string, cards []gemini.EntityCard) string {
+	var lines []string
+	for _, c := range cards {
+		if c.URL == "" || strings.Contains(text, c.URL) {
+			continue
+		}
+		title := strings.TrimSpace(c.Title)
+		if title == "" {
+			title = strings.TrimSpace(c.Brand)
+		}
+		if title == "" {
+			title = c.URL
+		}
+		var meta []string
+		if c.Brand != "" && !strings.Contains(strings.ToLower(title), strings.ToLower(c.Brand)) {
+			meta = append(meta, c.Brand)
+		}
+		if c.Price != "" {
+			meta = append(meta, c.Price)
+		}
+		line := fmt.Sprintf("[%s](%s)", title, c.URL)
+		if len(meta) > 0 {
+			line += " (" + strings.Join(meta, " · ") + ")"
+		}
+		lines = append(lines, "- "+line)
+	}
+	if len(lines) == 0 {
+		return text
+	}
+	block := strings.Join(lines, "\n")
+	if strings.TrimSpace(text) == "" {
+		return block
+	}
+	return strings.TrimRight(text, "\r\n") + "\n\n" + block
+}
+
 func marshalExtensionSSE(id, model string, created int64, field string, value any) []byte {
 	payload := map[string]any{
 		"id":                        id,

@@ -892,6 +892,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 			lastCID, lastRID      string
 			lastContextToken      string
 			grounding             []gemini.GroundingSource
+			entityCards           []gemini.EntityCard
 			attemptStateMu        sync.Mutex
 		)
 		observeIdentity := func(ansID, ansLabel string) {
@@ -986,6 +987,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 					lastContextToken = update.ContextToken
 				}
 				grounding = gemini.MergeGroundingSources(grounding, update.GroundingSources)
+				entityCards = gemini.MergeEntityCards(entityCards, update.EntityCards)
 				for _, frame := range update.Frames {
 					if !selected {
 						candidateID = frame.RCID
@@ -1648,6 +1650,9 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 		if len(calls) == 0 && limitFinish == "length" {
 			responseStatus = "incomplete"
 			incompleteDetails = map[string]any{"reason": "max_output_tokens"}
+		}
+		if !isStructuredMediaMode(ctx) && len(entityCards) > 0 && len(calls) == 0 && !prep.limits.enabled() {
+			contentStr = appendEntityCardMarkdown(contentStr, entityCards)
 		}
 		// Web-search citations are appended to the answer so the client sees the
 		// sources the model actually used, in the order Google returned them.

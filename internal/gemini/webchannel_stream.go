@@ -277,6 +277,7 @@ func runWebChannelTurn(
 		lastActivity       string
 		lastActionSig      string
 		grounding          []GroundingSource
+		entityCards        []EntityCard
 		failureReply       bool
 		mediaToolActive    bool
 		videoToolActive    bool
@@ -400,6 +401,9 @@ func runWebChannelTurn(
 				if len(u.GroundingSources) > 0 {
 					grounding = MergeGroundingSources(grounding, u.GroundingSources)
 				}
+				if len(u.EntityCards) > 0 {
+					entityCards = MergeEntityCards(entityCards, u.EntityCards)
+				}
 
 				resCID := cid
 				resRID := rid
@@ -421,9 +425,10 @@ func runWebChannelTurn(
 				}
 
 				hasMedia := len(u.GeneratedImages) > 0 || len(u.GeneratedVideos) > 0
-				hasFrameData := u.RCID != "" || u.Text != "" || u.Thoughts != "" || u.Done || hasMedia || len(u.GroundingSources) > 0
+				hasFrameData := u.RCID != "" || u.Text != "" || u.Thoughts != "" || u.Done || hasMedia || len(u.GroundingSources) > 0 || len(u.EntityCards) > 0
 				var candFrame Frame
 				var progress bool
+				frameCards := u.EntityCards
 				if hasFrameData {
 					rawText := u.Text
 					keepCardLink := false
@@ -438,6 +443,12 @@ func runWebChannelTurn(
 						rawText = strings.TrimSpace(googleGenContentPlaceholderRe.ReplaceAllString(rawText, ""))
 					}
 					cleanText, cleanThoughts := sanitizeCandidateTextAndThoughts(rawText, u.Thoughts, u.Done)
+					var tagCards []EntityCard
+					cleanText, tagCards = ExtractAndSanitizeEntityCards(cleanText)
+					if len(tagCards) > 0 {
+						frameCards = MergeEntityCards(frameCards, tagCards)
+						entityCards = MergeEntityCards(entityCards, tagCards)
+					}
 					if u.Done && cleanText == "" && lastText != "" {
 						cleanText = lastText
 					}
@@ -454,6 +465,7 @@ func runWebChannelTurn(
 						GeneratedImages:    u.GeneratedImages,
 						GeneratedVideos:    u.GeneratedVideos,
 						GroundingSources:   u.GroundingSources,
+						EntityCards:        frameCards,
 					}
 					trimText := strings.TrimSpace(cleanText)
 					trimThoughts := strings.TrimSpace(cleanThoughts)
@@ -552,11 +564,12 @@ func runWebChannelTurn(
 					Action:             u.Action,
 					FailureReply:       u.FailureReply,
 					GroundingSources:   u.GroundingSources,
+					EntityCards:        frameCards,
 				}
 				if hasFrameData {
 					parsed.Frames = []Frame{candFrame}
 				}
-				emitNow = len(parsed.Frames) > 0 || parsed.AnsweredModelID != "" || parsed.Activity != "" || parsed.Action != nil || parsed.FailureReply || parsed.CID != "" || parsed.RID != "" || parsed.ContextToken != "" || parsed.MediaToolActive || len(parsed.GroundingSources) > 0
+				emitNow = len(parsed.Frames) > 0 || parsed.AnsweredModelID != "" || parsed.Activity != "" || parsed.Action != nil || parsed.FailureReply || parsed.CID != "" || parsed.RID != "" || parsed.ContextToken != "" || parsed.MediaToolActive || len(parsed.GroundingSources) > 0 || len(parsed.EntityCards) > 0
 				doneWithToken := sawDone && (contextToken != "" || p.Temporary)
 				doneWaitingToken := sawDone && contextToken == "" && !p.Temporary
 				mu.Unlock()
@@ -779,6 +792,7 @@ func runWebChannelTurn(
 	curFirstAt := firstFrameAt
 	curLastAt := lastFrameAt
 	curGrounding := append([]GroundingSource(nil), grounding...)
+	curEntityCards := append([]EntityCard(nil), entityCards...)
 	sawImg := sawGeneratedImage
 	sawVid := sawGeneratedVideo
 	_ = sawFinalVideoReply
@@ -807,6 +821,7 @@ func runWebChannelTurn(
 		RID:              curRID,
 		Body:             curText,
 		GroundingSources: curGrounding,
+		EntityCards:      curEntityCards,
 		FirstFrameMs:     firstFrameMs,
 		GenWindowMs:      genWindowMs,
 		FrameCount:       curFrames,

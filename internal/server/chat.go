@@ -432,6 +432,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 			lastCID, lastRID      string
 			lastContextToken      string
 			grounding             []gemini.GroundingSource
+			entityCards           []gemini.EntityCard
 		)
 		observeIdentity := func(ansID, ansLabel string) {
 			if ansID == "" {
@@ -564,6 +565,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 					lastContextToken = update.ContextToken
 				}
 				grounding = gemini.MergeGroundingSources(grounding, update.GroundingSources)
+				entityCards = gemini.MergeEntityCards(entityCards, update.EntityCards)
 				for _, frame := range update.Frames {
 					if !selected {
 						candidateID = frame.RCID
@@ -732,6 +734,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 		}
 		if upstream != nil {
 			grounding = gemini.MergeGroundingSources(grounding, upstream.GroundingSources)
+			entityCards = gemini.MergeEntityCards(entityCards, upstream.EntityCards)
 		}
 
 		// Once a limit has fired, the committed answer is the snapshot the client
@@ -1340,6 +1343,11 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 		} else if sentText == "" && thoughts != "" {
 			content = stripLeakedThoughtsFromContent(toolbridge.StripToolGuard(text), thoughts)
 		}
+		if !structuredMedia && len(entityCards) > 0 && len(calls) == 0 && !prep.limits.enabled() {
+			if textStr, ok := content.(string); ok {
+				content = appendEntityCardMarkdown(textStr, entityCards)
+			}
+		}
 		// Web-search citations are appended to the answer so the client sees the
 		// sources the model actually used, in the order Google returned them.
 		if cfg.IncludeGrounding && !structuredMedia && len(grounding) > 0 && len(calls) == 0 && !prep.limits.enabled() {
@@ -1448,6 +1456,9 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 				if cfg.IncludeGrounding && len(grounding) > 0 {
 					emitExt("x_gemini_citations", gemini.GroundingCitationsWithIDs(grounding))
 				}
+				if cardItems := buildEntityCardExtensionItems(entityCards); len(cardItems) > 0 {
+					emitExt("x_gemini_entity_cards", cardItems)
+				}
 			}
 			if served != nil && (servedID != model.ModelID || labelMismatch) {
 				emit(map[string]any{"model_served": served}, nil, nil)
@@ -1497,6 +1508,10 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 			if cfg.IncludeGrounding && len(grounding) > 0 {
 				payload["x_gemini_protocol_version"] = 3
 				payload["x_gemini_citations"] = gemini.GroundingCitationsWithIDs(grounding)
+			}
+			if cardItems := buildEntityCardExtensionItems(entityCards); len(cardItems) > 0 {
+				payload["x_gemini_protocol_version"] = 3
+				payload["x_gemini_entity_cards"] = cardItems
 			}
 			setGSBHeaders(w, headersSent, account.ID, mid, curAttempt, lastUpstreamStatus, lastRetryReason)
 			outTokPre, _ := usage["completion_tokens"].(int)

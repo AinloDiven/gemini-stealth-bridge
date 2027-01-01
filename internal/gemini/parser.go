@@ -52,6 +52,7 @@ type Frame struct {
 	GeneratedImages    []GeneratedImage  `json:"generatedImages,omitempty"`
 	GeneratedVideos    []GeneratedVideo  `json:"generatedVideos,omitempty"`
 	GroundingSources   []GroundingSource `json:"groundingSources,omitempty"`
+	EntityCards        []EntityCard      `json:"entityCards,omitempty"`
 }
 
 // LineParseResult holds the parsed contents of one StreamGenerate line.
@@ -78,6 +79,7 @@ type LineParseResult struct {
 	StreamEnd        bool
 	Frames           []Frame
 	GroundingSources []GroundingSource
+	EntityCards      []EntityCard
 	Action           *ActionStatus
 }
 
@@ -206,6 +208,7 @@ const (
 // TrimUnstableStreamTail trims incomplete trailing placeholder URLs or
 // mid-stream auto-links that Gemini Web may rewrite on subsequent frames.
 func TrimUnstableStreamTail(s string) string {
+	s = trimTrailingEntityCardTag(s)
 	for _, re := range []*regexp.Regexp{trailingPlaceholderRe, trailingAutoLinkRe, trailingOpenLinkRe, trailingBareURLRe, trailingCiteRe} {
 		if loc := re.FindStringIndex(s); loc != nil {
 			return s[:loc[0]]
@@ -922,6 +925,7 @@ func ParseFrameLine(line string) (*LineParseResult, error) {
 							res.AnsweredModelLabel = ""
 						}
 						res.GroundingSources = MergeGroundingSources(res.GroundingSources, frame.GroundingSources)
+						res.EntityCards = MergeEntityCards(res.EntityCards, frame.EntityCards)
 						res.Frames = append(res.Frames, frame)
 					}
 				}
@@ -1019,8 +1023,10 @@ func parseCandidateSlice(c []any, answeredID, answeredLabel string) (Frame, bool
 		answeredLabel = ""
 	}
 	text, thoughts = sanitizeCandidateTextAndThoughts(text, thoughts, done)
+	text, tagCards := ExtractAndSanitizeEntityCards(text)
 
 	grounding := extractGroundingSources(c)
+	entityCards := MergeEntityCards(extractEntityCards(c), tagCards)
 
 	return Frame{
 		RCID:               rcid,
@@ -1032,6 +1038,7 @@ func parseCandidateSlice(c []any, answeredID, answeredLabel string) (Frame, bool
 		GeneratedImages:    images,
 		GeneratedVideos:    videos,
 		GroundingSources:   grounding,
+		EntityCards:        entityCards,
 	}, true
 }
 

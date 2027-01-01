@@ -32,6 +32,7 @@ type WebChannelUpdate struct {
 	GeneratedImages    []GeneratedImage
 	GeneratedVideos    []GeneratedVideo
 	GroundingSources   []GroundingSource
+	EntityCards        []EntityCard
 }
 
 // ParseWebChannelPayload decodes one base64-decoded processSession response frame.
@@ -171,6 +172,7 @@ func ParseWebChannelPayload(pb []byte) (WebChannelUpdate, bool) {
 			u.GeneratedImages = parseWebChannelGeneratedImages(f13)
 			u.GeneratedVideos = parseWebChannelGeneratedVideos(f13)
 			u.GroundingSources = MergeGroundingSources(u.GroundingSources, parseWebChannelFileCitations(f13))
+			u.EntityCards = MergeEntityCards(u.EntityCards, parseWebChannelEntityCards(f13))
 		}
 		if f23, ok, err := proto.SubMessage(f5Fields, 23); err == nil && ok {
 			if alt, ok := proto.Get(f23, 1); ok {

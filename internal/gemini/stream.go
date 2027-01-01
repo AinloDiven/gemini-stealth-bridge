@@ -93,6 +93,7 @@ type StreamResponse struct {
 	RID              string
 	Body             string
 	GroundingSources []GroundingSource
+	EntityCards      []EntityCard
 	BootstrapMs      int64
 	UpstreamTTFBMs   int64
 	FirstFrameMs     int64
@@ -572,6 +573,7 @@ func (ac *AccountClient) streamGenerateLocked(
 		sawStreamEnd     bool
 		stoppedEarly     bool
 		grounding        []GroundingSource
+		entityCards      []EntityCard
 		firstFrameAt     time.Time
 		lastFrameAt      time.Time
 	)
@@ -678,7 +680,8 @@ func (ac *AccountClient) streamGenerateLocked(
 			}
 		}
 		grounding = MergeGroundingSources(grounding, parsed.GroundingSources)
-		if onFrame != nil && (len(parsed.Frames) > 0 || parsed.AnsweredModelID != "" || parsed.MediaToolActive || parsed.Activity != "" || parsed.Action != nil || parsed.FailureReply || parsed.CID != "" || parsed.RID != "" || parsed.ContextToken != "") {
+		entityCards = MergeEntityCards(entityCards, parsed.EntityCards)
+		if onFrame != nil && (len(parsed.Frames) > 0 || parsed.AnsweredModelID != "" || parsed.MediaToolActive || parsed.Activity != "" || parsed.Action != nil || parsed.FailureReply || parsed.CID != "" || parsed.RID != "" || parsed.ContextToken != "" || len(parsed.EntityCards) > 0) {
 			return onFrame(parsed)
 		}
 		return nil
@@ -839,6 +842,7 @@ func (ac *AccountClient) streamGenerateLocked(
 		RID:              rid,
 		Body:             res.Body,
 		GroundingSources: grounding,
+		EntityCards:      entityCards,
 		BootstrapMs:      bootstrapMs,
 		UpstreamTTFBMs:   res.TTFBMs,
 		FirstFrameMs:     firstFrameMs,
