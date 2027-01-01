@@ -307,10 +307,12 @@ func BuildWAAField8(p SessionConfigParams) []byte {
 	leaves.Raw(62, nil)
 	leaves.Uint(68, personalCtxDisabled)
 	leaves.Uint(69, 2)
-	if p.CID != "" && p.ContextToken != "" {
+	if p.CID != "" {
 		leaves.Message(72, func(w *proto.Writer) {
 			w.String(1, p.CID)
-			w.String(8, p.ContextToken)
+			if p.ContextToken != "" {
+				w.String(8, p.ContextToken)
+			}
 		})
 	}
 	leaves.Uint(80, uint64(modelNumber))

@@ -42,16 +42,17 @@ type WebChannelTurnParams struct {
 }
 
 const (
-	webChannelPostDoneGrace      = 2 * time.Second
-	webChannelPollTimeout        = 3 * time.Second
-	webChannelMaxStreamReopens   = 24
-	webChannelMaxEmptyEOFs       = 2
-	webChannelEmptyEOFBackoff    = 50 * time.Millisecond
-	webChannelSlowFirstFrameLog  = 30 * time.Second
-	webChannelMaxTraceEvents     = 48
+	webChannelMaxStreamReopens  = 24
+	webChannelMaxEmptyEOFs      = 2
+	webChannelEmptyEOFBackoff   = 50 * time.Millisecond
+	webChannelSlowFirstFrameLog = 30 * time.Second
+	webChannelMaxTraceEvents    = 48
 )
 
-var webChannelConfigAckWait = 2 * time.Second
+var (
+	webChannelConfigAckWait = 2 * time.Second
+	webChannelPostDoneGrace = 12 * time.Second
+)
 
 type wcFrameTrace struct {
 	mu       sync.Mutex
@@ -531,7 +532,7 @@ func runWebChannelTurn(
 					if firstFrameAt.IsZero() {
 						firstFrameAt = nowFrame
 					}
-					if progress || sawDone || sawCandidate {
+					if u.Done || (!sawDone && (progress || sawCandidate)) {
 						lastFrameAt = nowFrame
 					}
 				}
@@ -556,8 +557,8 @@ func runWebChannelTurn(
 					parsed.Frames = []Frame{candFrame}
 				}
 				emitNow = len(parsed.Frames) > 0 || parsed.AnsweredModelID != "" || parsed.Activity != "" || parsed.Action != nil || parsed.FailureReply || parsed.CID != "" || parsed.RID != "" || parsed.ContextToken != "" || parsed.MediaToolActive || len(parsed.GroundingSources) > 0
-				doneWithToken := sawDone && contextToken != ""
-				doneWaitingToken := sawDone && contextToken == ""
+				doneWithToken := sawDone && (contextToken != "" || p.Temporary)
+				doneWaitingToken := sawDone && contextToken == "" && !p.Temporary
 				mu.Unlock()
 
 				if emitNow && onFrame != nil {
@@ -625,7 +626,7 @@ func runWebChannelTurn(
 			}
 
 			mu.Lock()
-			finished := stopped || sawDone || sawChannelClosed || cbErr != nil
+			finished := stopped || (sawDone && (contextToken != "" || p.Temporary)) || sawChannelClosed || cbErr != nil
 			mu.Unlock()
 			if finished || streamCtx.Err() != nil {
 				break
@@ -717,10 +718,6 @@ func runWebChannelTurn(
 	sErr := streamErr
 	cErr := cbErr
 	cand := sawCandidate
-	curText := lastText
-	curToken := contextToken
-	curCID := cid
-	curRID := rid
 	mu.Unlock()
 
 	if cErr != nil {
@@ -748,12 +745,22 @@ func runWebChannelTurn(
 	frameWatch.Disarm()
 	mu.Lock()
 	incompleteEnded := !sawDone && (reopenCount.Load() > 0 || emptyEOFCount.Load() > 0)
+	missingToken := sawDone && !p.Temporary && contextToken == ""
+	cidChanged := contCID != "" && cid != "" && cid != contCID
 	closedSnap := sawChannelClosed
 	firstFrameSnap := firstFrameAt
+	gotCIDSnap := cid
+	gotTokSnap := contextToken != ""
 	mu.Unlock()
 	if incompleteEnded {
 		log.Printf("[webchannel] stream ended without done (cont=%v ack=%v aid=%d reopens=%d emptyEOFs=%d cand=%v closed=%v elapsed=%v trace=[%s])",
 			contCID != "", sawConfigAck.Load(), sess.LastAID(), reopenCount.Load(), emptyEOFCount.Load(), cand, closedSnap, time.Since(postStartedAt).Round(time.Millisecond), trace.summary())
+	} else if cidChanged {
+		log.Printf("[webchannel] continuation CID changed (reqCID=%s gotCID=%s hasContTok=%v gotTok=%v ack=%v aid=%d reopens=%d elapsed=%v trace=[%s])",
+			contCID, gotCIDSnap, contToken != "", gotTokSnap, sawConfigAck.Load(), sess.LastAID(), reopenCount.Load(), time.Since(postStartedAt).Round(time.Millisecond), trace.summary())
+	} else if missingToken {
+		log.Printf("[webchannel] turn completed without ContextToken (cont=%v cid=%s ack=%v aid=%d reopens=%d closed=%v graceExpired=%v elapsed=%v trace=[%s])",
+			contCID != "", gotCIDSnap, sawConfigAck.Load(), sess.LastAID(), reopenCount.Load(), closedSnap, graceCancelled.Load(), time.Since(postStartedAt).Round(time.Millisecond), trace.summary())
 	} else if trace.unparsedCount() > 0 || (!firstFrameSnap.IsZero() && firstFrameSnap.Sub(postStartedAt) >= webChannelSlowFirstFrameLog) {
 		firstWait := time.Duration(0)
 		if !firstFrameSnap.IsZero() {
@@ -763,66 +770,11 @@ func runWebChannelTurn(
 			contCID != "", sawConfigAck.Load(), sess.LastAID(), reopenCount.Load(), trace.unparsedCount(), firstWait, time.Since(postStartedAt).Round(time.Millisecond), trace.summary())
 	}
 
-	// Continuation turns may finish the replayed stream before the new turn's
-	// backward frames arrive; poll briefly if no content has arrived yet.
 	mu.Lock()
-	hasContent := lastText != "" || sawGeneratedImage || sawGeneratedVideo
-	chanClosed := sawChannelClosed
-	mu.Unlock()
-	if !hasContent && !chanClosed && contCID != "" && ctx.Err() == nil {
-		for i := 0; i < 4; i++ {
-			mu.Lock()
-			hasContent = lastText != "" || sawGeneratedImage || sawGeneratedVideo
-			chanClosed = sawChannelClosed
-			mu.Unlock()
-			if hasContent || chanClosed {
-				break
-			}
-			pCtx, pCancel := context.WithTimeout(ctx, webChannelPollTimeout)
-			frames, pErr := sess.Poll(pCtx)
-			pCancel()
-			if pErr != nil || len(frames) == 0 {
-				break
-			}
-			if _, perr := processFrames(frames); perr != nil {
-				return nil, perr
-			}
-		}
-	}
-
-	// If ContextToken (f26) has not arrived yet after completion, run up to 2 short Polls to capture it.
-	mu.Lock()
-	hasContent = lastText != "" || sawGeneratedImage || sawGeneratedVideo
-	curToken = contextToken
-	done := sawDone
-	chanClosed = sawChannelClosed
-	mu.Unlock()
-	if done && hasContent && curToken == "" && !chanClosed && ctx.Err() == nil {
-		for i := 0; i < 2; i++ {
-			mu.Lock()
-			hasTok := contextToken != ""
-			chanClosed = sawChannelClosed
-			mu.Unlock()
-			if hasTok || chanClosed {
-				break
-			}
-			pCtx, pCancel := context.WithTimeout(ctx, webChannelPollTimeout)
-			frames, pErr := sess.Poll(pCtx)
-			pCancel()
-			if pErr != nil || len(frames) == 0 {
-				break
-			}
-			if _, perr := processFrames(frames); perr != nil {
-				return nil, perr
-			}
-		}
-	}
-
-	mu.Lock()
-	curText = lastText
+	curText := lastText
 	curFailure := failureReply
-	curCID = cid
-	curRID = rid
+	curCID := cid
+	curRID := rid
 	curFrames := frameCount
 	curFirstAt := firstFrameAt
 	curLastAt := lastFrameAt

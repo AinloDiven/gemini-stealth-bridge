@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf16"
@@ -1479,6 +1480,164 @@ func TestWebChannelHandshakeWatchdogAndTrace(t *testing.T) {
 		}
 		if strings.Contains(s, "SECRET_USER_TEXT") {
 			t.Fatalf("trace leaked payload text: %q", s)
+		}
+	})
+}
+
+func TestWebChannelContextTokenAndCIDOnlyContinuation(t *testing.T) {
+	t.Run("field72_encodes_cid_without_context_token", func(t *testing.T) {
+		f8 := BuildWAAField8(SessionConfigParams{
+			Language:   "zh-CN",
+			ConfigUUID: "CFG-CID-ONLY",
+			Proof:      "!proof",
+			Salt:       "0123456789abcdef0123456789abcdef",
+			CID:        "c_keep_me",
+			Turn:       4,
+		})
+		top, err := proto.Decode(f8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f5, ok, err := proto.SubMessage(top, 5)
+		if err != nil || !ok {
+			t.Fatalf("missing f5: ok=%v err=%v", ok, err)
+		}
+		leaves, ok, err := proto.SubMessage(f5, 1)
+		if err != nil || !ok {
+			t.Fatalf("missing leaves: ok=%v err=%v", ok, err)
+		}
+		f72, ok, err := proto.SubMessage(leaves, 72)
+		if err != nil || !ok {
+			t.Fatalf("expected leaf 72 to be encoded even without ContextToken")
+		}
+		if c1, ok := proto.Get(f72, 1); !ok || string(c1.Bytes) != "c_keep_me" {
+			t.Fatalf("leaf 72.1 = %q (ok=%v), want c_keep_me", c1.Bytes, ok)
+		}
+		if c8, ok := proto.Get(f72, 8); ok {
+			t.Fatalf("expected leaf 72.8 omitted when ContextToken empty, got %q", c8.Bytes)
+		}
+	})
+
+	proofSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(proof.Proof{Proof: "p", Salt: "s", Text: "hi"})
+	}))
+	defer proofSrv.Close()
+
+	b64 := base64.StdEncoding.EncodeToString
+
+	t.Run("delayed_post_done_token_captured_on_live_stream_without_eof", func(t *testing.T) {
+		origGrace := webChannelPostDoneGrace
+		webChannelPostDoneGrace = 2 * time.Second
+		defer func() { webChannelPostDoneGrace = origGrace }()
+
+		doneFrame := b64(encodeTestWebChannelPayload("c_vid", "r_vid", "rc_vid", "video ok", "", "", "e6fa609c3fa255c0", "Neon Medium", "", 2, false, nil))
+		tokFrame := b64(encodeTestWebChannelPayload("c_vid", "r_vid", "", "", "", "Aw_DELAYED_VIDEO_TOK", "", "", "", 0, false, nil))
+
+		var xmlhttpCalls atomic.Int32
+		pr, pw := io.Pipe()
+		sc, _ := transport.NewStealthClient(transport.ClientConfig{
+			CustomDoer: &wcStubDoer{fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+				q := req.URL.Query()
+				switch {
+				case q.Get("CVER") == "22":
+					return &fhttp.Response{
+						StatusCode: 200,
+						Header:     fhttp.Header{"X-Http-Session-Id": []string{"G-VID"}},
+						Body:       io.NopCloser(strings.NewReader(wrapWebChannelFrame(0, "c", "S-VID"))),
+					}, nil
+				case q.Get("TYPE") == "xmlhttp":
+					xmlhttpCalls.Add(1)
+					go func() {
+						_, _ = pw.Write([]byte(wrapWebChannelFrame(1, "CgA=")))
+						_, _ = pw.Write([]byte(wrapWebChannelFrame(2, doneFrame)))
+						// Simulate video commit delay before m44.f26 arrives on the same
+						// open long-poll stream (no HTTP EOF before ofs=2).
+						time.Sleep(220 * time.Millisecond)
+						_, _ = pw.Write([]byte(wrapWebChannelFrame(3, tokFrame)))
+						// Keep pipe open until client closes body (matching real Google).
+						<-req.Context().Done()
+						_ = pw.Close()
+					}()
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: pr}, nil
+				default:
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+				}
+			}},
+		})
+
+		var gotToken string
+		start := time.Now()
+		resp, err := runWebChannelTurn(context.Background(), WebChannelTurnParams{
+			StealthClient: sc,
+			ProofClient:   proof.NewClient(proofSrv.URL),
+			CookieHeader:  "SAPISID=test",
+			Prompt:        "hi",
+		}, func(u *LineParseResult) error {
+			if u.ContextToken != "" {
+				gotToken = u.ContextToken
+			}
+			return nil
+		})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("runWebChannelTurn: %v", err)
+		}
+		if resp.Body != "video ok" || gotToken != "Aw_DELAYED_VIDEO_TOK" {
+			t.Fatalf("resp=%+v gotToken=%q", resp, gotToken)
+		}
+		if xmlhttpCalls.Load() != 1 {
+			t.Fatalf("expected 1 streaming GET without post-done Poll reconnect, got %d", xmlhttpCalls.Load())
+		}
+		if elapsed > 1200*time.Millisecond {
+			t.Fatalf("expected immediate return once delayed token arrived, elapsed=%v", elapsed)
+		}
+	})
+
+	t.Run("temporary_turn_does_not_wait_for_post_done_token", func(t *testing.T) {
+		origGrace := webChannelPostDoneGrace
+		webChannelPostDoneGrace = 3 * time.Second
+		defer func() { webChannelPostDoneGrace = origGrace }()
+
+		doneFrame := b64(encodeTestWebChannelPayload("c_tmp", "r_tmp", "rc_tmp", "temp ok", "", "", "e6fa609c3fa255c0", "Neon Medium", "", 2, false, nil))
+		pr, pw := io.Pipe()
+		sc, _ := transport.NewStealthClient(transport.ClientConfig{
+			CustomDoer: &wcStubDoer{fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+				q := req.URL.Query()
+				switch {
+				case q.Get("CVER") == "22":
+					return &fhttp.Response{
+						StatusCode: 200,
+						Header:     fhttp.Header{"X-Http-Session-Id": []string{"G-TMP"}},
+						Body:       io.NopCloser(strings.NewReader(wrapWebChannelFrame(0, "c", "S-TMP"))),
+					}, nil
+				case q.Get("TYPE") == "xmlhttp":
+					go func() {
+						_, _ = pw.Write([]byte(wrapWebChannelFrame(1, "CgA=")))
+						_, _ = pw.Write([]byte(wrapWebChannelFrame(2, doneFrame)))
+						<-req.Context().Done()
+						_ = pw.Close()
+					}()
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: pr}, nil
+				default:
+					return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+				}
+			}},
+		})
+
+		start := time.Now()
+		resp, err := runWebChannelTurn(context.Background(), WebChannelTurnParams{
+			StealthClient: sc,
+			ProofClient:   proof.NewClient(proofSrv.URL),
+			CookieHeader:  "SAPISID=test",
+			Temporary:     true,
+			Prompt:        "hi",
+		}, nil)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("runWebChannelTurn: %v", err)
+		}
+		if resp.Body != "temp ok" || elapsed > time.Second {
+			t.Fatalf("expected temporary turn to finish immediately on done, elapsed=%v resp=%+v", elapsed, resp)
 		}
 	})
 }
